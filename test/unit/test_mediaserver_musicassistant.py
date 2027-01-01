@@ -83,6 +83,7 @@ class FakeMA:
         self.task_status = 'success'
         self.status_code = 200
         self.fail = set()
+        self.fail_status = 500
         self.next_id = 100
 
     def post(self, url, headers=None, json=None, timeout=None):
@@ -91,8 +92,8 @@ class FakeMA:
         self.calls.append((command, args))
         if headers.get('Authorization') != f'Bearer {TOKEN}':
             return _error_resp(401)
-        if command in self.fail:
-            return _error_resp(500)
+        if command in self.fail or (command, args.get('item_id')) in self.fail:
+            return _error_resp(self.fail_status)
         return _resp(self.handle(command, args))
 
     def handle(self, command, args):  # noqa: C901 - one branch per API command
@@ -108,6 +109,8 @@ class FakeMA:
                 m['provider_instance'] in wanted for m in t['provider_mappings'])]
             if args.get('played_only'):
                 items = [t for t in items if t.get('play_count')]
+            if args.get('order_by') == 'timestamp_added_desc':
+                items.sort(key=lambda t: t.get('added', 0), reverse=True)
             if args.get('order_by') == 'play_count_desc':
                 items.sort(key=lambda t: t.get('play_count', 0), reverse=True)
             return _page(items, args)
@@ -246,6 +249,65 @@ class TestCatalogue:
                                             'DateCreated': '2026-01-02'}]
         assert len(ma.get_recent_albums(0)) == 2
         assert ma.search_albums('truth')[0]['id'] == '7'
+
+    def _add_loose(self, fake, count):
+        fake.tracks += [
+            {'item_id': str(100 + i), 'provider': 'library', 'name': f'Loose {i}', 'duration': 100,
+             'artists': [{'item_id': '70', 'name': 'Beanie Sigel'}], 'album': None, 'added': i,
+             'provider_mappings': [_mapping(f'0/B/loose{i}.mp3')]}
+            for i in range(count)
+        ]
+
+    def test_tracks_without_album_come_as_groups(self, fake):
+        self._add_loose(fake, 5)
+        with patch.object(ma, 'LOOSE_GROUP_SIZE', 2), patch.object(ma, 'MA_PAGE_SIZE', 3):
+            groups = ma.get_recent_albums(0)[2:]
+        # the streaming-only track 3 has no album either, but is not local
+        assert [g['Id'] for g in groups] == ['loose_100_101', 'loose_102_103', 'loose_104']
+        assert groups[0]['Name'] == 'Tracks without album 1/3'
+        tracks = ma.get_tracks_from_album('loose_100_101')
+        assert [(t['Id'], t['Album']) for t in tracks] == [('100', None), ('101', None)]
+        assert tracks[0]['FilePath'].endswith('0/B/loose0.mp3')
+        lookups = [a for c, a in fake.calls if c == 'music/tracks/get']
+        assert lookups and all(
+            a['allow_update_metadata'] is False and a['recursive'] is False for a in lookups)
+
+    def test_new_track_keeps_existing_group_ids(self, fake):
+        self._add_loose(fake, 4)
+        with patch.object(ma, 'LOOSE_GROUP_SIZE', 2):
+            before = [g['Id'] for g in ma.get_recent_albums(0)[2:]]
+            fake.tracks.append(dict(fake.tracks[-1], item_id='1000', added=99))
+            assert [g['Id'] for g in ma.get_recent_albums(0)[2:]] == before + ['loose_1000']
+
+    def test_limit_counts_only_tracks_without_album(self, fake):
+        self._add_loose(fake, 5)
+        with patch.object(ma, 'MA_PAGE_SIZE', 2):
+            recent = ma.get_recent_albums(2)
+        assert [a['Id'] for a in recent] == ['7', '8', 'loose_103_104']
+
+    def test_group_honours_library_filter(self, fake):
+        self._add_loose(fake, 1)
+        fake.cfg.MUSIC_LIBRARIES = 'NAS'
+        assert [a['Id'] for a in ma.get_recent_albums(0)] == ['7', '8']
+        assert ma.get_tracks_from_album('loose_100') == []
+
+    @pytest.mark.parametrize('status, resolved', [(404, ['101']), (500, ['101']), (503, []), (401, [])])
+    def test_single_lookup_failure(self, fake, status, resolved):
+        self._add_loose(fake, 2)
+        fake.fail.add(('music/tracks/get', '100'))
+        fake.fail_status = status
+        assert [t['Id'] for t in ma.get_tracks_from_album('loose_100_101')] == resolved
+
+    def test_all_lookups_failing_is_an_error(self, fake):
+        self._add_loose(fake, 2)
+        fake.fail.add('music/tracks/get')
+        with pytest.raises(requests.exceptions.HTTPError):
+            ma._loose_tracks('loose_100_101')
+
+    def test_failed_listing_keeps_the_albums(self, fake):
+        self._add_loose(fake, 2)
+        fake.fail.add('music/tracks/library_items')
+        assert [a['Id'] for a in ma.get_recent_albums(0)] == ['7', '8']
 
     def test_catalogue_error_propagates_others_are_contained(self, fake):
         fake.fail.add('music/albums/library_items')

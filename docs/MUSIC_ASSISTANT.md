@@ -16,6 +16,9 @@ server (2.10 or newer) directly, without Jellyfin, Navidrome or Plex in between.
   relative path Music Assistant stores for each track.
 - Only tracks of Music Assistant's local filesystem providers (`filesystem_local`,
   `filesystem_smb`, `filesystem_nfs`, ...) are analyzed; streaming-service tracks are skipped.
+- Tracks without an album are analyzed too, in groups of 20 named "Tracks without album".
+  An analysis of the N most recent albums also takes the N most recent tracks without album;
+  with fewer than N of them the whole track list is read once to find them.
 - "Music libraries" are Music Assistant's filesystem provider instances, so the library
   filter selects providers by instance id or name.
 - Playlists created by AudioMuse-AI appear as Music Assistant playlists.

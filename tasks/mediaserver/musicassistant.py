@@ -22,6 +22,8 @@ Main Features:
   tracks are skipped.
 * "Libraries" are Music Assistant filesystem provider instances, so
   MUSIC_LIBRARIES filters by provider instance id or name.
+* Tracks without an album are analyzed too: get_recent_albums packs them into
+  "loose track" groups that get_tracks_from_album resolves like an album.
 * Playlists are created as Music Assistant library playlists (builtin provider).
 """
 
@@ -48,6 +50,8 @@ _TASK_DONE = {'success'}
 _TASK_FAILED = {'failed', 'cancelled', 'canceled', 'partial_success'}
 FILESYSTEM_DOMAIN_PREFIX = 'filesystem_'
 LIBRARY = 'library'
+LOOSE_PREFIX = 'loose_'
+LOOSE_GROUP_SIZE = 20
 
 
 class MusicAssistantError(Exception):
@@ -108,16 +112,19 @@ def _call(command, args=None, user_creds=None, timeout=REQUESTS_TIMEOUT):
         raise MusicAssistantError(f"Music Assistant {command}: response is not JSON") from exc
 
 
-def _paged(command, args, user_creds=None, page_size=None, max_items=None):
+def _paged(command, args, user_creds=None, page_size=None, max_items=None, keep=None):
+    """All items of a paged command; ``keep`` drops items page by page, before ``max_items`` counts."""
     page_size = page_size or MA_PAGE_SIZE
     collected = []
     offset = 0
     while True:
-        size = page_size if max_items is None else min(page_size, max_items - len(collected))
+        size = page_size
+        if max_items is not None and keep is None:
+            size = min(page_size, max_items - len(collected))
         page = _call(command, {**args, 'limit': size, 'offset': offset}, user_creds)
         if not isinstance(page, list):
             raise MusicAssistantError(f"Music Assistant {command}: expected a list")
-        collected.extend(page)
+        collected.extend(page if keep is None else filter(keep, page))
         if max_items is not None and len(collected) >= max_items:
             return collected[:max_items]
         if len(page) < size:
@@ -261,13 +268,80 @@ def get_recent_albums(limit):
     except Exception:
         logger.exception("Music Assistant get_recent_albums failed")
         return []
-    return [_normalize_album(a) for a in albums if isinstance(a, dict)]
+    return [_normalize_album(a) for a in albums if isinstance(a, dict)] + (
+        _loose_track_groups(limit, providers)
+    )
+
+
+def _loose_track_groups(limit, providers):
+    """The newest ``limit`` (0 = all) local tracks without an album, as album-like groups.
+
+    The group id lists its library ids, so a worker needs no second catalogue scan. The ids
+    are sorted, so tracks added later only change the last group and not every group id.
+    """
+    try:
+        tracks = _paged(
+            'music/tracks/library_items',
+            {'order_by': 'timestamp_added_desc', 'provider': providers, 'summary': False},
+            max_items=None if limit == 0 else max(1, limit),
+            keep=lambda t: isinstance(t, dict) and not t.get('album') and _is_local(t, providers),
+        )
+    except Exception:
+        logger.exception("Music Assistant: listing tracks without an album failed")
+        return []
+    ids = sorted((str(t.get('item_id')) for t in tracks), key=int)
+    groups = [ids[i:i + LOOSE_GROUP_SIZE] for i in range(0, len(ids), LOOSE_GROUP_SIZE)]
+    if groups:
+        logger.info(f"Found {len(ids)} tracks without an album ({len(groups)} groups)")
+    return [
+        {
+            'Id': LOOSE_PREFIX + '_'.join(group),
+            'Name': f"Tracks without album {number}/{len(groups)}",
+            'AlbumArtist': 'Various Artists',
+            'Year': None,
+            'DateCreated': 0,
+        }
+        for number, group in enumerate(groups, 1)
+    ]
+
+
+def _loose_tracks(group_id, user_creds=None):
+    """The group's tracks; one Music Assistant no longer knows is left out.
+
+    An unknown id is answered with 404, or 500 by older servers. If no lookup works at
+    all the error is raised: that is a server problem, not a group of deleted tracks.
+    The lookup must not queue a metadata refresh in Music Assistant for every track.
+    """
+    tracks = []
+    error = None
+    for track_id in group_id.removeprefix(LOOSE_PREFIX).split('_'):
+        try:
+            tracks.append(_call(
+                'music/tracks/get',
+                {'item_id': track_id, 'provider_instance_id_or_domain': LIBRARY,
+                 'allow_update_metadata': False, 'recursive': False},
+                user_creds,
+            ))
+        except requests.exceptions.HTTPError as exc:
+            if getattr(exc.response, 'status_code', None) not in (404, 500):
+                raise
+            error = exc
+            logger.warning(f"Music Assistant: skipping track {track_id} without album: {exc}")
+    if error is not None and not tracks:
+        raise error
+    return tracks
 
 
 def get_tracks_from_album(album_id, user_creds=None):
     user_creds = context.active_creds(user_creds)
     try:
         providers = _target_providers(user_creds)
+        if str(album_id).startswith(LOOSE_PREFIX):
+            return [
+                _normalize_track(t, providers, user_creds)
+                for t in _loose_tracks(str(album_id), user_creds)
+                if isinstance(t, dict) and _is_local(t, providers)
+            ]
         tracks = _call(
             'music/albums/album_tracks',
             {'item_id': str(album_id), 'provider_instance_id_or_domain': LIBRARY,
