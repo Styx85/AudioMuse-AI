@@ -313,6 +313,35 @@ class TestPlaylists:
         assert ma.create_instant_playlist(' Chat ', ['1'])['Name'] == 'Chat_instant'
         assert ma.delete_playlist('50') is True
 
+    def test_track_ids_bypass_the_cached_listing(self, fake):
+        ma.get_playlist_track_ids('50')
+        args = next(a for c, a in fake.calls if c == 'music/playlists/playlist_tracks')
+        assert args['force_refresh'] is True
+
+    def test_track_ids_are_empty_when_a_lookup_fails(self, fake):
+        created = ma.create_playlist('Mix', ['1', '2'])
+        handle = fake.handle
+
+        def flaky(command, args):
+            if command == 'music/get_library_item' and args['provider_instance_id_or_domain'] == SMB:
+                raise OSError('connection reset')
+            return handle(command, args)
+
+        with patch.object(fake, 'handle', side_effect=flaky):
+            assert ma.get_playlist_track_ids(created['Id']) == []
+
+    def test_track_ids_skip_entries_outside_the_library(self, fake):
+        created = ma.create_playlist('Mix', ['1', '2'])
+        handle = fake.handle
+
+        def missing(command, args):
+            if command == 'music/get_library_item' and args['provider_instance_id_or_domain'] == SMB:
+                return None
+            return handle(command, args)
+
+        with patch.object(fake, 'handle', side_effect=missing):
+            assert ma.get_playlist_track_ids(created['Id']) == ['1']
+
     @pytest.mark.parametrize('status', ['failed', 'partial_success'])
     def test_failed_background_task_is_reported(self, fake, status):
         fake.task_status = status

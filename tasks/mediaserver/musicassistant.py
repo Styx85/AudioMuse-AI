@@ -472,12 +472,17 @@ def delete_playlist(playlist_id):
 
 
 def get_playlist_track_ids(playlist_id, user_creds=None):
-    """Library ids of a playlist; entries carrying their real provider are mapped back."""
+    """Library ids of a playlist; entries carrying their real provider are mapped back.
+
+    Returns [] when any lookup fails: callers keep their stored playlist on an empty
+    answer, while a shortened list would silently replace it.
+    """
     user_creds = context.active_creds(user_creds)
     try:
         items = _call(
             'music/playlists/playlist_tracks',
-            {'item_id': str(playlist_id), 'provider_instance_id_or_domain': LIBRARY},
+            {'item_id': str(playlist_id), 'provider_instance_id_or_domain': LIBRARY,
+             'force_refresh': True},
             user_creds,
         )
     except Exception:
@@ -498,8 +503,8 @@ def get_playlist_track_ids(playlist_id, user_creds=None):
                 user_creds,
             )
         except Exception:
-            logger.debug(f"Music Assistant: no library item for playlist entry {t.get('item_id')}")
-            continue
+            logger.exception(f"Music Assistant get_playlist_track_ids failed for {playlist_id}")
+            return []
         if isinstance(lib, dict) and lib.get('item_id') is not None:
             ids.append(str(lib['item_id']))
     return ids
