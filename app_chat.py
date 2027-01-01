@@ -34,9 +34,11 @@ import re
 import time
 
 import app_server_context
+from app_auth import server_url_for_role
 from error import error_manager
 from error.error_dictionary import (
     ERR_CONFIG_INVALID,
+    ERR_FORBIDDEN,
     ERR_INVALID_REQUEST,
     ERR_PLAYLIST_REJECTED,
     UNKNOWN_ERROR_CODE,
@@ -150,9 +152,9 @@ def chat_config_defaults_api():
         {
             "default_ai_provider": cfg.AI_MODEL_PROVIDER,
             "default_ollama_model_name": cfg.OLLAMA_MODEL_NAME,
-            "ollama_server_url": cfg.OLLAMA_SERVER_URL,
+            "ollama_server_url": server_url_for_role(cfg.OLLAMA_SERVER_URL),
             "default_openai_model_name": cfg.OPENAI_MODEL_NAME,
-            "openai_server_url": cfg.OPENAI_SERVER_URL,
+            "openai_server_url": server_url_for_role(cfg.OPENAI_SERVER_URL),
             "default_gemini_model_name": cfg.GEMINI_MODEL_NAME,
             "default_mistral_model_name": cfg.MISTRAL_MODEL_NAME,
             "instant_playlist_default_n_results": cfg.INSTANT_PLAYLIST_DEFAULT_N_RESULTS,
@@ -161,9 +163,13 @@ def chat_config_defaults_api():
     ), 200
 
 
+_ADMIN_ONLY_AI_FIELDS = ('ai_provider', 'ai_model', 'ollama_server_url', 'openai_server_url')
+
+
 def _reject_invalid_user_input(data):
     # Shared guard for both chat endpoints: 400 on non-dict body, blank userInput,
-    # or userInput longer than INSTANT_PLAYLIST_MAX_INPUT_CHARS.
+    # or userInput longer than INSTANT_PLAYLIST_MAX_INPUT_CHARS; 403 when a
+    # non-admin sends an AI provider, model or server URL.
     if (
         not isinstance(data, dict)
         or not isinstance(data.get('userInput'), str)
@@ -174,6 +180,11 @@ def _reject_invalid_user_input(data):
     if len(data['userInput']) > max_chars:
         return json_error(
             ERR_INVALID_REQUEST, f"userInput is too long (max {max_chars} characters)"
+        )
+    if getattr(g, 'auth_role', None) != 'admin' and any(k in data for k in _ADMIN_ONLY_AI_FIELDS):
+        logger.warning("chat_playlist_api: non-admin request tried to choose the AI provider, model or URL")
+        return json_error(
+            ERR_FORBIDDEN, "Only an admin can change the AI provider, model or server URL"
         )
     return None
 
@@ -518,6 +529,7 @@ def _run_chat_pipeline(data, log_messages):
 
     from tasks.ai.tools import get_mcp_tools
     from tasks.ai.planner import plan_and_execute_once, requested_playlist_shape
+    from tasks.ai.providers.openai import hide_url_password
 
     original_user_input = data.get('userInput')
     # Detect if user's request mentions ratings (guard against AI hallucinating rating filters)
@@ -592,7 +604,7 @@ def _run_chat_pipeline(data, log_messages):
     logger.info(
         "chat_playlist_api -> provider=%s url=%s model=%s (default_provider=%s, client_override=%s)",
         ai_provider,
-        _resolved_url,
+        hide_url_password(str(_resolved_url)),
         _resolved_model,
         config.AI_MODEL_PROVIDER,
         bool(data.get('ai_provider')),
@@ -1062,11 +1074,14 @@ def create_media_server_playlist_api():
         if not created_playlist_info:
             raise Exception("Media server did not return playlist information after creation.")
 
-        return jsonify(
-            {
-                "message": f"Successfully created playlist '{user_playlist_name}' on the media server with ID: {created_playlist_info.get('Id')}"
-            }
-        ), 200
+        playlist_id = created_playlist_info.get('Id') if isinstance(created_playlist_info, dict) else created_playlist_info
+        payload = {
+            "message": f"Successfully created playlist '{user_playlist_name}' on the media server with ID: {playlist_id}"
+        }
+        if info.get('filtered'):
+            payload.update(mapped=info['mapped'], skipped=info['skipped'], filtered=info['filtered'])
+            payload['message'] += f". {info['filtered']} left out by the instrumental filter."
+        return jsonify(payload), 200
 
     except Exception as e:
         # Log detailed error on the server

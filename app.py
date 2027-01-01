@@ -33,6 +33,7 @@ import config
 from sanitization import sanitize_for_log
 
 from tasks.setup_manager import setup_manager
+from tasks import instrumental_manager
 
 # Swagger imports
 from flasgger import Swagger
@@ -76,7 +77,9 @@ from app_auth import (
     check_setup_needed,
     seed_admin_from_env,
     resolve_jwt_secret,
+    server_url_for_role,
 )
+from app_oidc import init_app as init_oidc
 
 from error.error_manager import AudioMuseError
 from error.error_dictionary import (
@@ -199,24 +202,45 @@ def inject_globals():
     except Exception:
         logger.exception("Could not build the sidebar server picker data")
         nav_music_servers = None
+    # The song player's endpoints, for static/song_player.js and song_demo.js
+    # (loaded by the layout on the pages that list songs).
+    song_player = None
+    try:
+        from flask import url_for
+        song_player = {
+            'play': url_for('recording_search_bp.recording_search_play_api', item_id='__ID__'),
+            'smart_fade': url_for('recording_search_bp.recording_search_smart_fade_api'),
+            'smart_fade_warmup': url_for('recording_search_bp.recording_search_smart_fade_warmup_api'),
+            'transition': url_for('recording_search_bp.recording_search_transition_api'),
+            'demo': url_for('demo_bp.demo_api'),
+        }
+    except Exception:
+        logger.exception("Could not build the song player URLs")
     return dict(
         app_version=APP_VERSION,
         clap_enabled=CLAP_ENABLED,
         lyrics_enabled=LYRICS_ENABLED,
         neural_enabled=NEURAL_FINGERPRINT_ENABLED,
+        # The Instrumental switch needs the inputs of the instrumental map.
+        vocal_filter_enabled=not instrumental_manager.missing_inputs(),
+        vocal_filter_default=instrumental_manager.default_mode(),
         auth_enabled=config.AUTH_ENABLED,
         setup_saved=not check_setup_needed(),
         is_admin=(auth_role == 'admin'),
+        is_sso=getattr(g, 'auth_sso', False),
         current_user=current_user,
         plugin_menu_items=plugin_menu_items,
         nav_music_servers=nav_music_servers,
         search_page_size=SEARCH_PAGE_SIZE,
         search_min_chars=SEARCH_MIN_QUERY_LENGTH,
+        song_player=song_player,
     )
 
 
-# Register the auth barrier + auth routes (/login, /auth, /logout, /api/users).
+# Register the auth barrier + auth routes (/login, /auth, /logout, /api/users),
+# then the optional single sign-on routes (/auth/oidc/start, /auth/oidc/callback).
 init_auth(app, setup_manager, _get_jwt_secret)
+init_oidc(app)
 
 
 @app.before_request
@@ -245,6 +269,7 @@ _STATUS_POLL_PATHS = frozenset({
     '/api/active_tasks',
     '/api/last_task',
     '/api/health',
+    '/api/version',
 })
 _STATUS_POLL_PREFIXES = ('/api/status/',)
 
@@ -368,7 +393,8 @@ if not _is_worker:
         # accepts. Valid rows are never rewritten; only retired keys are
         # removed, then every parameter that has no row yet is written with
         # the value this process runs with (environment or config.py default,
-        # SETUP_BOOTSTRAP_EXCLUDED_KEYS stay env-only). From the next start on
+        # SETUP_BOOTSTRAP_EXCLUDED_KEYS stay env-only, and disabled SSO
+        # provider settings are cleared). From the next start on
         # the database is the only source of those values, so a changed
         # default never flips a setting an installation already has.
         setup_manager.prune_obsolete_config_values(config)
@@ -971,9 +997,9 @@ def get_config_endpoint():
             "min_songs_per_genre_for_stratification": config.MIN_SONGS_PER_GENRE_FOR_STRATIFICATION,
             "stratified_sampling_target_percentile": config.STRATIFIED_SAMPLING_TARGET_PERCENTILE,
             "ai_model_provider": config.AI_MODEL_PROVIDER,
-            "ollama_server_url": config.OLLAMA_SERVER_URL,
+            "ollama_server_url": server_url_for_role(config.OLLAMA_SERVER_URL),
             "ollama_model_name": config.OLLAMA_MODEL_NAME,
-            "openai_server_url": config.OPENAI_SERVER_URL,
+            "openai_server_url": server_url_for_role(config.OPENAI_SERVER_URL),
             "openai_model_name": config.OPENAI_MODEL_NAME,
             "gemini_model_name": config.GEMINI_MODEL_NAME,
             "mistral_model_name": config.MISTRAL_MODEL_NAME,
@@ -1196,6 +1222,7 @@ def _register_blueprints(flask_app):
     from app_path import path_bp
     from app_external import external_bp
     from app_alchemy import alchemy_bp
+    from app_instrumental import instrumental_bp
     from app_map import map_bp
     from app_artist_similarity import artist_similarity_bp
     from app_album_creation import album_creation_bp
@@ -1210,16 +1237,17 @@ def _register_blueprints(flask_app):
     from app_music_servers import music_servers_bp
     from app_hyperbolic import hyperbolic_bp
     from app_recording_search import recording_search_bp
+    from app_demo import demo_bp
     from app_models import models_bp
 
     flask_app.register_blueprint(chat_bp, url_prefix='/chat')
     flask_app.register_blueprint(external_bp, url_prefix='/external')
     for blueprint in (
         clustering_bp, analysis_bp, cron_bp, ivf_bp, sonic_fingerprint_bp, path_bp,
-        alchemy_bp, map_bp, artist_similarity_bp, album_creation_bp, clap_search_bp,
+        instrumental_bp, alchemy_bp, map_bp, artist_similarity_bp, album_creation_bp, clap_search_bp,
         lyrics_search_bp,
         sem_grove_bp, backup_bp, migration_bp, dashboard_bp, users_bp, sync_bp,
-        music_servers_bp, hyperbolic_bp, recording_search_bp, models_bp,
+        music_servers_bp, hyperbolic_bp, recording_search_bp, demo_bp, models_bp,
     ):
         flask_app.register_blueprint(blueprint)
 
@@ -1509,8 +1537,8 @@ if not _is_worker:
             from app_dashboard import (
                 refresh_dashboard_stats,
                 refresh_dashboard_charts_stats,
+                refresh_dashboard_no_voice_stats,
                 dashboard_refresh_interval,
-                DASHBOARD_CHARTS_REFRESH_INTERVAL_SECONDS,
             )
 
             # Wait a minute after startup so the initial DB/index warm-up and
@@ -1518,18 +1546,16 @@ if not _is_worker:
             # the content scans.
             sleep(60)
             fast_interval = dashboard_refresh_interval()
-            ticks_per_charts = max(1, DASHBOARD_CHARTS_REFRESH_INTERVAL_SECONDS // fast_interval)
-            tick = 0
             while True:
                 try:
+                    # Both blocks are checked every tick and scanned when their
+                    # tables changed or an hour passed; the distribution charts
+                    # keep at most one scan an hour (app_dashboard gates both).
                     refresh_dashboard_stats(app)
-                    # Distribution charts on their own hourly cadence: at startup
-                    # (tick 0) so they fill in, then once every ticks_per_charts.
-                    if tick % ticks_per_charts == 0:
-                        refresh_dashboard_charts_stats(app)
+                    refresh_dashboard_charts_stats(app)
+                    refresh_dashboard_no_voice_stats(app)
                 except Exception:
                     app.logger.exception('dashboard stats refresh failed')
-                tick += 1
                 sleep(fast_interval)
         except Exception:
             app.logger.exception('dashboard stats refresher main loop error')
@@ -1545,6 +1571,10 @@ if not _is_worker:
     from taskqueue.maintenance import start_blob_reclaim_thread
 
     start_blob_reclaim_thread(app)
+
+    import app_play_cache
+
+    app_play_cache.start_sweeper()
 else:
     logger.info('Running as a queue worker: skipping index loading, the event listener and the cron thread.')
 

@@ -17,12 +17,10 @@ identifies a phone recording from any part of a song.
 
 Main Features:
 * decode_clip streams the upload (bytes or a file-like object) to a temporary
-  file, refusing it past RECORDING_SEARCH_MAX_UPLOAD_MB while copying so a big
-  file never sits in RAM, decodes whatever container PyAV understands (the
-  browser's webm/opus recording, mp3, flac, m4a, a video's sound track)
-  through the analysis loader at the clip's native rate, and cuts it to
-  RECORDING_SEARCH_MAX_CLIP_SECONDS. The loader itself never decodes more than
-  AUDIO_LOAD_TIMEOUT seconds, so a 1 GB file costs disk and transfer, not memory.
+  file, refusing it past RECORDING_SEARCH_MAX_UPLOAD_MB while copying (never
+  all in RAM), decodes any container PyAV reads (webm/opus, mp3, flac, m4a, a
+  video's sound) through the analysis loader at the native rate, cuts it to
+  RECORDING_SEARCH_MAX_CLIP_SECONDS; the loader stops at AUDIO_LOAD_TIMEOUT s.
 * normalize_level brings the clip to RECORDING_SEARCH_TARGET_LEVEL_DB RMS,
   refusing a silent clip, and the level before the gain is reported with the
   results.
@@ -35,14 +33,17 @@ Main Features:
 * search_by_track is the entry point for a library song: its stored
   fingerprint is cut into up to three 20-second windows (a fifth, half and
   four fifths of the way in), each is aligned on every other track, and the
-  best score per song is kept, so the other recordings of that song (copies,
-  remasters, compilations) come out first without the song finding itself.
-  No audio is decoded and no model runs.
-* warmup_recording_models maps the index when it is not (normally a no-op,
-  Flask maps it at startup and keeps it), preloads the encoder session and
-  arms the idle timer (every search, search_by_track included, re-arms it)
-  that releases that session and the cell cache, then returns the freed heap
-  to the OS, after RECORDING_SEARCH_WARMUP_DURATION seconds without a query.
+  best score per song is kept. Like similar song it then drops repeats of the
+  song or a kept result (same title and author, or a fingerprint twin: mean
+  cosine plus a 20 s alignment) and caps MAX_SONGS_PER_ARTIST, with an index
+  margin so the count holds. No audio is decoded and no model runs.
+* smart_fade_order: one path by end/start match, outro/intro BPM,
+  intensity, sound, key (30 s edges, no silence) or a kept order; a window
+  by a fingerprint change wins a near tie. A pair lacking two current
+  profiles keeps the old flat score.tempo penalty and no key
+* warmup_recording_models maps the index if Flask has not, preloads the encoder
+  and arms the idle timer (every search re-arms it) that frees the session and
+  the cell cache after RECORDING_SEARCH_WARMUP_DURATION seconds without a query.
 """
 
 import logging
@@ -53,8 +54,12 @@ import tempfile
 import numpy as np
 
 import config
+from tasks.album_creation_manager import INTENSITY_WEIGHTS, arousal_of, centered_moods, folded_tempo, zscores
 from tasks.idle_unload import IdleUnloadTimer
 from tasks.memory_utils import release_memory_to_os
+from tasks.search_shaping import name_key_for
+from tasks.smart_fade_analysis import wheel
+from tasks.smart_fade_mix import EDGE_SECONDS, MAX_LOCK_CENTS, OCTAVES, tempos_match
 
 logger = logging.getLogger(__name__)
 
@@ -201,6 +206,23 @@ def search_neural(audio, sr, n_results):
 
 _WINDOW_ROWS = 40
 _WINDOW_POSITIONS = (0.2, 0.5, 0.8)
+_FADE_WINDOW_ROWS = 8
+_FADE_STEP_ROWS = 2
+_FADE_SILENCE_COSINE = 0.95
+_FADE_BOUNDARY_ROWS = 4
+_FADE_BOUNDARY_WEIGHT = 0.02
+_FADE_SEGMENT_ROWS = 2
+_FADE_TEMPO_PENALTY = 0.5
+_FADE_TEMPO_WEIGHT = 1.75
+_FADE_SPREAD_RANGE = (0.06, 0.11)
+_FADE_INTENSITY_WEIGHT = 0.04
+_FADE_SOUND_WEIGHT = 0.1
+_FADE_KEY_WEIGHT = 2.0
+_FADE_WEAK_WEIGHT = 1.0
+_FADE_SEGMENT = 3
+_FADE_MOVES_PER_SONG = 2
+_FADE_MIN_GAIN = 1e-6
+_TWIN_ALIGN_SCORE = 0.5
 
 
 def _stored_fingerprint(item_id):
@@ -223,6 +245,404 @@ def query_windows(vectors):
     return [vectors[start:start + _WINDOW_ROWS] for start in starts]
 
 
+def fade_edges(rows, decode=None):
+    from tasks.neural_fingerprint import HOP_SECONDS
+
+    count = int(rows.shape[0])
+    edge = max(1, min(int(EDGE_SECONDS / HOP_SECONDS), count // 2))
+    decode = decode or (lambda part: part)
+    return decode(rows[:edge]), decode(rows[count - edge:]), count
+
+
+def _stored_edges(item_ids):
+    from database import get_db
+    from tasks import neural_fingerprint
+    from tasks.neural_fingerprint_index import iter_codes
+
+    found = {}
+    for item_id, codes in iter_codes(get_db(), list(dict.fromkeys(item_ids))):
+        if codes is not None and codes.shape[0]:
+            found[item_id] = fade_edges(codes, neural_fingerprint.decode_codes)
+    return found
+
+
+def _stored_twins(item_ids):
+    from database import get_db
+    from tasks import neural_fingerprint
+    from tasks.neural_fingerprint_index import iter_codes
+
+    found = {}
+    for item_id, codes in iter_codes(get_db(), list(dict.fromkeys(item_ids))):
+        if codes is not None and codes.shape[0]:
+            mean = neural_fingerprint.decode_codes(codes).mean(axis=0)
+            found[item_id] = {'mean': mean / max(float(np.linalg.norm(mean)), 1e-9), 'codes': codes}
+    return found
+
+
+def _alignment(rows, other):
+    best = -1.0
+    for window in query_windows(rows):
+        width = window.shape[0]
+        if other.shape[0] >= width:
+            sims = window @ other.T
+            span = other.shape[0] - width + 1
+            best = max(best, float(sum(sims[k, k:k + span] for k in range(width)).max()) / width)
+    return best
+
+
+def _without_repeats(item_id, ranked, limit):
+    from tasks import neural_fingerprint
+
+    threshold = float(config.DUPLICATE_DISTANCE_THRESHOLD_NEURAL_FINGERPRINT or 0.0)
+    cap = int(config.MAX_SONGS_PER_ARTIST or 0)
+    ids = [item_id] + [row['item_id'] for row in ranked]
+    metadata = _fetch_track_metadata(ids)
+    songs = _stored_twins(ids) if threshold > 0 else {}
+    decoded = {}
+
+    def rows(song_id):
+        if song_id not in decoded:
+            decoded[song_id] = neural_fingerprint.decode_codes(songs[song_id]['codes'])
+        return decoded[song_id]
+
+    def twins(a, b):
+        if a not in songs or b not in songs or float(songs[a]['mean'] @ songs[b]['mean']) < 1.0 - threshold:
+            return False
+        return max(_alignment(rows(a), rows(b)), _alignment(rows(b), rows(a))) >= _TWIN_ALIGN_SCORE
+
+    seed = metadata.get(item_id) or {}
+    names = {name_key_for(seed.get('title'), seed.get('author'))} - {None}
+    claimed, kept, artists, dropped = [item_id], [], {}, 0
+    for row in ranked:
+        if len(kept) >= limit:
+            break
+        info = metadata.get(row['item_id'])
+        if not info:
+            continue
+        name = name_key_for(info.get('title'), info.get('author'))
+        artist = (info.get('author') or '').strip().lower()
+        repeat = name is not None and name in names
+        capped = bool(artist) and 0 < cap <= artists.get(artist, 0)
+        if repeat or capped or any(twins(row['item_id'], other) for other in claimed):
+            dropped += 1
+            continue
+        kept.append(row)
+        claimed.append(row['item_id'])
+        if name is not None:
+            names.add(name)
+        if artist:
+            artists[artist] = artists.get(artist, 0) + 1
+    if dropped:
+        logger.info('Search by song left out %d songs: repeats, fingerprint twins or past the per-artist cap', dropped)
+    return kept
+
+
+def _stored_tempos(item_ids):
+    from database import get_db
+    from tasks.smart_fade_analysis import VERSION
+
+    cur = get_db().cursor()
+    try:
+        cur.execute(
+
+            "SELECT item_id, COALESCE(CASE WHEN %s AND smart_fade_analysis->>'version' = %s "
+            "THEN (smart_fade_analysis->'summary'->>'bpm')::real END, tempo) "
+            "FROM score WHERE item_id = ANY(%s)",
+            (config.SMART_FADE_ADVANCED, VERSION, list(dict.fromkeys(item_ids))),
+        )
+        return dict(cur.fetchall())
+    finally:
+        cur.close()
+
+
+def _tempo_penalty(tempos):
+    values = np.array([float(tempo or 0.0) for tempo in tempos])
+    known = values > 0.0
+    values = np.where(known, values, 1.0)
+    clash = ~tempos_match(values[:, None], values[None, :]) & known[:, None] & known[None, :]
+    return _FADE_TEMPO_PENALTY * clash.astype(np.float32)
+
+
+def _fade_spread(best):
+    others = ~np.eye(best.shape[0], dtype=bool)
+    others[:, 0] = False
+    spread = float(np.std(best[others])) if others.any() else 0.0
+    return float(np.clip(spread, *_FADE_SPREAD_RANGE))
+
+
+def _tempo_matrix(tempos, incoming=None):
+    outgoing = np.array([float(tempo or 0.0) for tempo in tempos])
+    incoming = outgoing if incoming is None else np.array([float(tempo or 0.0) for tempo in incoming])
+    known = (outgoing > 0.0)[:, None] & (incoming > 0.0)[None, :]
+    ratio = np.where(outgoing > 0.0, outgoing, 1.0)[:, None] / np.where(incoming > 0.0, incoming, 1.0)[None, :]
+    cents = np.min([np.abs(1200.0 * np.log2(ratio * relation)) for relation in OCTAVES], axis=0)
+    similarity = np.where(cents <= MAX_LOCK_CENTS, 1.0 - 0.5 * cents / MAX_LOCK_CENTS, -1.0)
+    similarity = np.where(known, similarity, 0.0)
+    np.fill_diagonal(similarity, 0.0)
+    return similarity.astype(np.float32)
+
+
+def _edge_tempos(traits, tempos):
+    def edge(trait, name, tempo):
+        return ((trait or {}).get('tonal') or {}).get(name) or tempo
+
+    return ([edge(trait, 'outro_bpm', tempo) for trait, tempo in zip(traits, tempos)],
+            [edge(trait, 'intro_bpm', tempo) for trait, tempo in zip(traits, tempos)])
+
+
+def _fade_windows(vectors, width):
+    rows = np.asarray(vectors, dtype=np.float32)
+    rows = rows / np.maximum(np.linalg.norm(rows, axis=1, keepdims=True), 1e-9)
+    still = np.einsum('ij,ij->i', rows[1:], rows[:-1]) >= _FADE_SILENCE_COSINE
+    silent = np.zeros(rows.shape[0], dtype=np.int32)
+    silent[1:] |= still
+    silent[:-1] |= still
+    silent_sums = np.concatenate([[0], np.cumsum(silent)])
+    sums = np.cumsum(np.vstack([np.zeros((1, rows.shape[1]), dtype=np.float32), rows]), axis=0)
+    windows = sums[width:] - sums[:-width]
+    windows /= np.maximum(np.linalg.norm(windows, axis=1, keepdims=True), 1e-9)
+    return windows, silent_sums[width:] == silent_sums[:-width]
+
+
+def _row_boundaries(vectors):
+    rows = np.asarray(vectors, dtype=np.float32)
+    count, reach = rows.shape[0], _FADE_BOUNDARY_ROWS
+    curve = np.zeros(count, dtype=np.float32)
+    if count < 2 * reach + 1:
+        return curve
+    sums = np.cumsum(np.vstack([np.zeros((1, rows.shape[1]), dtype=np.float32), rows]), axis=0)
+    at = np.arange(reach, count - reach + 1)
+    before, after = sums[at] - sums[at - reach], sums[at + reach] - sums[at]
+    cosine = np.einsum('ij,ij->i', before, after) / np.maximum(np.linalg.norm(before, axis=1) * np.linalg.norm(after, axis=1), 1e-9)
+    curve[at] = 1.0 - cosine
+    inside = curve[at]
+    floor, top = float(np.median(inside)), float(np.percentile(inside, 90))
+    return np.clip((curve - floor) / max(top - floor, 1e-6), 0.0, 1.0)
+
+
+def _fade_candidates(clean, step):
+    positions = np.arange(0, clean.size, step) if step > 0 else np.arange(clean.size - 1, -1, step)
+    kept = positions[clean[positions]]
+    return kept if kept.size else positions
+
+
+def _fade_profile(edges):
+    head, tail, count = edges
+    width = min(_FADE_WINDOW_ROWS, head.shape[0])
+    (intro_windows, intro_clean), (outro_windows, outro_clean) = _fade_windows(head, width), _fade_windows(tail, width)
+    intro = _fade_candidates(intro_clean, _FADE_STEP_ROWS)
+    outro = _fade_candidates(outro_clean, -_FADE_STEP_ROWS)
+    head_cuts, tail_cuts = _row_boundaries(head), _row_boundaries(tail)
+    after_outro = np.minimum(outro + width + _FADE_SEGMENT_ROWS - 1, tail.shape[0] - 1)
+    return {
+        'rows': count, 'width': width, 'intro': intro, 'outro': outro + count - tail.shape[0],
+        'intro_windows': intro_windows[intro], 'outro_windows': outro_windows[outro],
+        'intro_bonus': _FADE_BOUNDARY_WEIGHT * head_cuts[intro], 'outro_bonus': _FADE_BOUNDARY_WEIGHT * tail_cuts[after_outro],
+    }
+
+
+def _fade_times(profile, start_row, end_row):
+    from tasks.neural_fingerprint import HOP_SECONDS, SAMPLE_RATE, SEGMENT_SAMPLES
+
+    segment = SEGMENT_SAMPLES / SAMPLE_RATE
+    last_row = profile['rows'] - 1
+    return {
+        'fade_in_seconds': round(start_row * HOP_SECONDS, 1),
+        'fade_out_seconds': round((last_row if end_row is None else end_row) * HOP_SECONDS + segment, 1),
+        'duration_seconds': round(last_row * HOP_SECONDS + segment, 1),
+    }
+
+
+def _fades_in_order(edges):
+    profiles = [None if edge is None else _fade_profile(edge) for edge in edges]
+    fade_in, fade_out = {}, {}
+    for current in range(len(profiles) - 1):
+        ending, opening = profiles[current], profiles[current + 1]
+        if ending is None or opening is None:
+            continue
+        sims = ending['outro_windows'] @ opening['intro_windows'].T + ending['outro_bonus'][:, None] + opening['intro_bonus'][None, :]
+        best_outro, best_intro = np.unravel_index(int(np.argmax(sims)), sims.shape)
+        fade_out[current] = int(ending['outro'][best_outro]) + ending['width'] - 1
+        fade_in[current + 1] = int(opening['intro'][best_intro])
+    return [
+        (index, None if profile is None else _fade_times(profile, fade_in.get(index, 0), fade_out.get(index)))
+        for index, profile in enumerate(profiles)
+    ]
+
+
+def _pair_matrix(profiles):
+    intro_windows = np.vstack([profile['intro_windows'] for profile in profiles])
+    intro_bonus = np.concatenate([profile['intro_bonus'] for profile in profiles])
+    sizes = np.array([profile['intro'].size for profile in profiles])
+    starts = np.concatenate([[0], np.cumsum(sizes)[:-1]])
+    lanes = np.arange(int(sizes.max()))
+    slots = np.where(lanes[None, :] < sizes[:, None], starts[:, None] + lanes[None, :], intro_windows.shape[0])
+    count = len(profiles)
+    every = np.arange(count)
+    best = np.empty((count, count), dtype=np.float32)
+    outro_at = np.empty((count, count), dtype=np.int64)
+    intro_at = np.empty((count, count), dtype=np.int64)
+    for current, profile in enumerate(profiles):
+        sims = profile['outro_windows'] @ intro_windows.T + profile['outro_bonus'][:, None] + intro_bonus[None, :]
+        rows = sims.argmax(axis=0)
+        top = np.append(sims[rows, np.arange(sims.shape[1])], -np.inf)
+        cells = top[slots]
+        pick = cells.argmax(axis=1)
+        column = slots[every, pick]
+        best[current] = cells[every, pick]
+        intro_at[current] = pick
+        outro_at[current] = rows[np.minimum(column, rows.size - 1)]
+    return best, outro_at, intro_at
+
+
+def _intensity(traits, tempos):
+    moods = [centered_moods((trait or {}).get('moods') or '') for trait in traits]
+    signals = {
+        'arousal': zscores([arousal_of(mood) for mood in moods]),
+        'energy': zscores([(trait or {}).get('energy') for trait in traits]),
+        'tempo': zscores([folded_tempo(tempo) for tempo in tempos]),
+    }
+    return zscores(list(sum(weight * signals[name] for name, weight in INTENSITY_WEIGHTS.items())))
+
+
+def _sound_matrix(traits):
+    vectors = [(trait or {}).get('sound') for trait in traits]
+    size = next((vector.size for vector in vectors if vector is not None and vector.size), 0)
+    count = len(vectors)
+    known = np.array([vector is not None and vector.size == size > 0 for vector in vectors])
+    if known.sum() < 2:
+        return np.zeros((count, count), dtype=np.float32)
+    rows = np.stack([vector if ok else np.zeros(size, dtype=np.float32) for vector, ok in zip(vectors, known)]).astype(np.float32)
+    rows /= np.maximum(np.linalg.norm(rows, axis=1, keepdims=True), 1e-9)
+    pairs = known[:, None] & known[None, :] & ~np.eye(count, dtype=bool)
+    sims = rows @ rows.T
+    return np.where(pairs, sims - float(sims[pairs].mean()), 0.0).astype(np.float32)
+
+
+def _harmonic_matrix(traits):
+    def position(trait, edge):
+        summary = trait.get('tonal') or {}
+        tone = summary.get(edge) or summary.get('key')
+        found = wheel(*tone[:2]) if tone else wheel(trait.get('key'), trait.get('scale'))
+        return np.nan if found is None else float(found)
+
+    outgoing = np.array([position(trait or {}, 'outro') for trait in traits])
+    incoming = np.array([position(trait or {}, 'intro') for trait in traits])
+    distance = np.abs(outgoing[:, None] - incoming[None, :])
+    similarity = np.cos(2.0 * np.pi * np.minimum(distance, 12.0 - distance) / 12.0)
+    similarity = np.where(np.isnan(similarity), 0.0, similarity)
+    np.fill_diagonal(similarity, 0.0)
+    return similarity.astype(np.float32)
+
+
+def _path_gain(score):
+    others = ~np.eye(score.shape[0], dtype=bool)
+    others[:, 0] = False
+    floor = float(np.median(score[others])) if others.any() else 0.0
+    return score - _FADE_WEAK_WEIGHT * np.maximum(0.0, floor - score)
+
+
+def _greedy_path(gain):
+    path, left = [0], np.ones(gain.shape[0], dtype=bool)
+    left[0] = False
+    while left.any():
+        following = int(np.argmax(np.where(left, gain[path[-1]], -np.inf)))
+        path.append(following)
+        left[following] = False
+    return np.array(path)
+
+
+def _better_path(path, gain):
+    count = path.size
+    for _move in range(_FADE_MOVES_PER_SONG * count):
+        links = gain[path[:-1], path[1:]]
+        lanes = np.arange(count - 1)[None, :]
+        best, move = _FADE_MIN_GAIN, None
+        for length in range(1, min(_FADE_SEGMENT, count - 2) + 1):
+            starts = np.arange(1, count - length + 1)
+            ends = starts + length - 1
+            firsts, lasts = path[starts], path[ends]
+            tail = ends + 1 < count
+            lift = np.where(tail, gain[path[starts - 1], path[np.minimum(ends + 1, count - 1)]] - links[np.minimum(ends, count - 2)], 0.0) - links[starts - 1]
+            slots = gain[path[:-1][None, :], firsts[:, None]] + gain[lasts[:, None], path[1:][None, :]] - links[None, :]
+            slots[(lanes >= (starts - 1)[:, None]) & (lanes <= ends[:, None])] = -np.inf
+            slots = np.concatenate([slots, np.where(tail, gain[path[-1], firsts], -np.inf)[:, None]], axis=1) + lift[:, None]
+            row, column = np.unravel_index(int(np.argmax(slots)), slots.shape)
+            if slots[row, column] > best:
+                best, move = float(slots[row, column]), (int(starts[row]), length, int(column))
+        if move is None:
+            break
+        start, length, column = move
+        rest = np.concatenate([path[:start], path[start + length:]])
+        place = rest.size if column == count - 1 else column + 1 - (length if column > start else 0)
+        path = np.concatenate([rest[:place], path[start:start + length], rest[place:]])
+    return path
+
+
+def smart_fade_order(edges, tempos=None, keep_order=False, traits=None):
+    if keep_order:
+        return _fades_in_order(edges)
+    usable = [index for index, edge in enumerate(edges) if edge is not None]
+    missing = [(index, None) for index in sorted(set(range(len(edges))) - set(usable))]
+    if not usable:
+        return missing
+    known_tempos = [tempos[index] if tempos else None for index in usable]
+    known_traits = [traits[index] if traits else None for index in usable]
+    profiles = [_fade_profile(edges[index]) for index in usable]
+    best, outro_at, intro_at = _pair_matrix(profiles)
+    intensity = _intensity(known_traits, known_tempos)
+    analyzed = np.array([bool((trait or {}).get('tonal')) for trait in known_traits])
+    musical = (_FADE_TEMPO_WEIGHT * _tempo_matrix(*_edge_tempos(known_traits, known_tempos))
+               + _FADE_KEY_WEIGHT * _harmonic_matrix(known_traits))
+    score = (
+        best
+        + np.where(analyzed[:, None] & analyzed[None, :], _fade_spread(best) * musical, -_tempo_penalty(known_tempos))
+        - _FADE_INTENSITY_WEIGHT * np.abs(intensity[:, None] - intensity[None, :])
+        + _FADE_SOUND_WEIGHT * _sound_matrix(known_traits)
+    )
+    gain = _path_gain(score)
+    path = _better_path(_greedy_path(gain), gain) if len(usable) > 2 else _greedy_path(gain)
+    fade_in, fade_out = {int(path[0]): 0}, {}
+    for current, following in zip(path[:-1].tolist(), path[1:].tolist()):
+        fade_out[current] = int(profiles[current]['outro'][outro_at[current, following]]) + profiles[current]['width'] - 1
+        fade_in[following] = int(profiles[following]['intro'][intro_at[current, following]])
+    ordered = [(usable[n], _fade_times(profiles[n], fade_in[n], fade_out.get(n))) for n in path.tolist()]
+    return ordered + missing
+
+
+def _stored_traits(item_ids):
+    from database import get_db
+    from tasks.smart_fade_analysis import VERSION
+
+    cur = get_db().cursor()
+    try:
+        cur.execute(
+            "SELECT s.item_id, s.energy, s.other_features, e.embedding, s.key, s.scale, "
+            "CASE WHEN s.smart_fade_analysis->>'version' = %s THEN s.smart_fade_analysis->'summary' END "
+            "FROM score s LEFT JOIN embedding e ON e.item_id = s.item_id WHERE s.item_id = ANY(%s)",
+            (VERSION if config.SMART_FADE_ADVANCED else None, list(dict.fromkeys(item_ids))),
+        )
+        return {
+            item_id: {'energy': energy, 'moods': moods, 'key': key, 'scale': scale, 'tonal': tonal,
+                      'sound': None if blob is None else np.frombuffer(bytes(blob), dtype=np.float32)}
+            for item_id, energy, moods, blob, key, scale, tonal in cur.fetchall()
+        }
+    finally:
+        cur.close()
+
+
+def smart_fade_playlist(item_ids, keep_order=False):
+    edges = _stored_edges(item_ids)
+    if keep_order:
+        return smart_fade_order([edges.get(item_id) for item_id in item_ids], keep_order=True)
+    tempos = _stored_tempos(item_ids)
+    traits = _stored_traits(item_ids)
+    return smart_fade_order(
+        [edges.get(item_id) for item_id in item_ids], [tempos.get(item_id) for item_id in item_ids],
+        traits=[traits.get(item_id) for item_id in item_ids],
+    )
+
+
 def search_by_track(item_id, n_results=None):
     from tasks import neural_fingerprint, neural_fingerprint_index
 
@@ -240,12 +660,12 @@ def search_by_track(item_id, n_results=None):
         _arm_idle_unload()
     best = {}
     for window in query_windows(vectors):
-        for row in neural_fingerprint_index.identify_vectors(window, n_results, exclude_ids=(item_id,)):
+        for row in neural_fingerprint_index.identify_vectors(window, n_results + max(20, n_results // 4), exclude_ids=(item_id,)):
             current = best.get(row['item_id'])
             if current is None or row['score'] > current['score']:
                 best[row['item_id']] = dict(row)
-    ranked = neural_fingerprint_index.flag_identified(sorted(best.values(), key=lambda row: -row['score']))
-    rows = _rows_with_metadata(ranked[:n_results])
+    kept = _without_repeats(item_id, sorted(best.values(), key=lambda row: -row['score']), n_results)
+    rows = _rows_with_metadata(neural_fingerprint_index.flag_identified(kept))
     return {'item_id': item_id, 'results': rows, 'count': len(rows)}
 
 

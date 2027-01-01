@@ -200,6 +200,15 @@ USERS_PASSWORD_CHANGED_AT_DDL = (
     "ADD COLUMN IF NOT EXISTS password_changed_at TIMESTAMP"
 )
 
+OIDC_ROLE_IAT_DDL = (
+    'ALTER TABLE IF EXISTS audiomuse_users ADD COLUMN IF NOT EXISTS oidc_role_iat BIGINT'
+)
+
+USERS_DISABLED_DDL = (
+    "ALTER TABLE IF EXISTS audiomuse_users "
+    "ADD COLUMN IF NOT EXISTS disabled BOOLEAN NOT NULL DEFAULT FALSE"
+)
+
 MAP_PROJECTION_CACHE = None
 
 _embedded_server = None
@@ -552,6 +561,7 @@ def save_task_status(
     progress=0,
     details=None,
     raise_on_error=False,
+    max_runtime_minutes=None,
 ):
     try:
         db = get_db()
@@ -563,14 +573,18 @@ def save_task_status(
         _normalize_task_details(details, status)
 
     details_json = json.dumps(details) if details is not None else None
+    payload = (
+        json.dumps({'max_runtime_minutes': max_runtime_minutes})
+        if max_runtime_minutes else None
+    )
 
     written = False
     cur = db.cursor()
     try:
         cur.execute(
             """
-            INSERT INTO task_status (task_id, parent_task_id, task_type, sub_type_identifier, status, progress, details, timestamp, start_time, end_time)
-            SELECT %s, %s, %s, %s, %s, %s, %s, NOW(), %s, CASE WHEN %s = ANY(%s) THEN %s ELSE NULL END
+            INSERT INTO task_status (task_id, parent_task_id, task_type, sub_type_identifier, status, progress, details, payload, timestamp, start_time, end_time)
+            SELECT %s, %s, %s, %s, %s, %s, %s, %s, NOW(), %s, CASE WHEN %s = ANY(%s) THEN %s ELSE NULL END
             WHERE %s IS NULL
                OR EXISTS (
                     SELECT 1 FROM task_status AS parent
@@ -614,6 +628,7 @@ def save_task_status(
                 status,
                 progress,
                 details_json,
+                payload,
                 current_unix_time,
                 status,
                 _TERMINAL_STATUSES,
@@ -1428,24 +1443,34 @@ def delete_stale_analysis_exclusions(server_id, present_provider_item_ids, conn=
         cur.close()
 
 
-def clear_analysis_exclusions():
+def _clear_marked_rows(delete_sql, params, stats_key):
     db = get_db()
     try:
         with db.cursor() as cur:
-            cur.execute("DELETE FROM analysis_exclusions")
+            cur.execute(delete_sql, params)
             deleted = cur.rowcount
             cur.execute(
                 "UPDATE dashboard_stats "
-                "SET content = jsonb_set(content, '{unanalyzable_tracks}', '0') WHERE id = 1"
+                "SET content = jsonb_set(content, '{" + stats_key + "}', '0') WHERE id = 1"
             )
         db.commit()
     except Exception:
         try:
             db.rollback()
         except Exception:
-            logger.debug("Analysis-exclusion clear rollback failed", exc_info=True)
+            logger.debug("Clear of %s rollback failed", stats_key, exc_info=True)
         raise
     return int(deleted if deleted is not None and deleted >= 0 else 0)
+
+
+def clear_analysis_exclusions():
+    return _clear_marked_rows("DELETE FROM analysis_exclusions", None, 'unanalyzable_tracks')
+
+
+def clear_no_voice_lyrics(axis_blob):
+    return _clear_marked_rows(
+        "DELETE FROM lyrics_embedding WHERE axis_vector = %s", (axis_blob,), 'no_voice_tracks'
+    )
 
 
 def get_lyrics_axis_vectors(item_ids):
@@ -1743,6 +1768,9 @@ def init_db():
             _ensure_column(cur, 'score', 'year', 'year INTEGER')
             _ensure_column(cur, 'score', 'rating', 'rating INTEGER')
             _ensure_column(cur, 'score', 'file_path', 'file_path TEXT')
+            _ensure_column(cur, 'score', 'smart_fade_analysis', 'smart_fade_analysis JSONB')
+            _ensure_column(cur, 'score', 'smart_fade_runtime', 'smart_fade_runtime JSONB')
+            cur.execute("DROP TABLE IF EXISTS smart_fade_runtime")
             cur.execute(
                 "ALTER TABLE score ADD COLUMN IF NOT EXISTS duration DOUBLE PRECISION"
             )
@@ -1965,12 +1993,14 @@ def init_db():
                 "ALTER TABLE cron_retry DROP COLUMN IF EXISTS last_attempt_at"
             )
             cur.execute(
-                "CREATE TABLE IF NOT EXISTS audiomuse_users (id SERIAL PRIMARY KEY, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+                "CREATE TABLE IF NOT EXISTS audiomuse_users (id SERIAL PRIMARY KEY, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user', disabled BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
             )
             cur.execute(
                 "ALTER TABLE audiomuse_users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'user'"
             )
             cur.execute(USERS_PASSWORD_CHANGED_AT_DDL)
+            cur.execute(OIDC_ROLE_IAT_DDL)
+            cur.execute(USERS_DISABLED_DDL)
             cur.execute(
                 "CREATE TABLE IF NOT EXISTS dashboard_stats ("
                 "id INTEGER PRIMARY KEY, "
@@ -2008,6 +2038,11 @@ def init_db():
             cur.execute("ALTER TABLE alchemy_anchors ADD COLUMN IF NOT EXISTS inclusions JSONB")
             cur.execute(
                 "CREATE TABLE IF NOT EXISTS alchemy_radios (id SERIAL PRIMARY KEY, anchor_id INTEGER UNIQUE NOT NULL REFERENCES alchemy_anchors(id) ON DELETE CASCADE, temperature DOUBLE PRECISION NOT NULL, n_results INTEGER NOT NULL, enabled BOOLEAN NOT NULL DEFAULT TRUE, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+            )
+            _ensure_column(
+                cur, 'alchemy_radios', 'vocal_mode',
+                "vocal_mode TEXT NOT NULL DEFAULT 'mixed' "
+                "CHECK (vocal_mode IN ('mixed', 'instrumental_only', 'vocals_only'))",
             )
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS migration_session (
@@ -2874,16 +2909,17 @@ def get_active_main_task(
     return dict(active_task) if active_task else None
 
 
-def get_queue_blocking_task(conn=None):
+def get_queue_blocking_task(conn=None, *, include_server_sweep=False):
     db = conn or get_db()
     cur = db.cursor(cursor_factory=DictCursor)
     non_terminal_statuses = (TASK_STATUS_PENDING, TASK_STATUS_STARTED, TASK_STATUS_PROGRESS)
+    sweep_gate = " OR task_type = 'server_sweep'" if include_server_sweep else ""
     try:
         cur.execute(
             "SELECT task_id, task_type, status, details "
             "FROM task_status "
-            "WHERE status IN %s AND parent_task_id IS NULL "
-            "AND (task_type = ANY(%s) OR task_type LIKE ANY(%s)) "
+            "WHERE status IN %s AND ((parent_task_id IS NULL "
+            "AND (task_type = ANY(%s) OR task_type LIKE ANY(%s)))" + sweep_gate + ") "
             "ORDER BY timestamp DESC LIMIT 1",
             (
                 non_terminal_statuses,
@@ -2904,8 +2940,10 @@ def get_waiting_core_cron_retry(conn=None):
         cur.execute(
             "SELECT task_type, retry_until FROM cron_retry "
             "WHERE NOT (task_type LIKE ANY(%s)) AND retry_until > %s "
+            "AND NOT (task_type = 'cleaning' AND EXISTS ("
+            "SELECT 1 FROM task_status WHERE task_type = 'server_sweep' AND status = ANY(%s))) "
             "ORDER BY first_blocked_at LIMIT 1",
-            ([prefix + '%' for prefix in task_types.PREFIXES], time.time()),
+            ([prefix + '%' for prefix in task_types.PREFIXES], time.time(), list(config.TASK_STATUS_LIVE)),
         )
         waiting = cur.fetchone()
     finally:
@@ -3103,12 +3141,37 @@ def update_alchemy_anchor_name(anchor_id, name):
         cur.close()
 
 
+def update_alchemy_anchor_points(anchor, centroid, exclusions, inclusions):
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "UPDATE alchemy_anchors SET centroid = %s, exclusions = %s, inclusions = %s "
+            "WHERE id = %s AND created_at IS NOT DISTINCT FROM %s",
+            (
+                json.dumps(centroid),
+                json.dumps(exclusions) if exclusions else None,
+                json.dumps(inclusions),
+                anchor['id'],
+                anchor['created_at'],
+            ),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+
+
 def get_alchemy_radios():
     conn = get_db()
     cur = conn.cursor(cursor_factory=DictCursor)
     try:
         cur.execute(
-            "SELECT r.id, r.anchor_id, a.name, r.temperature, r.n_results, r.enabled "
+            "SELECT r.id, r.anchor_id, a.name, r.temperature, r.n_results, r.enabled, r.vocal_mode, "
+            "a.inclusions->'recipe' AS recipe "
             "FROM alchemy_radios r JOIN alchemy_anchors a ON a.id = r.anchor_id "
             "ORDER BY a.name"
         )
@@ -3121,14 +3184,14 @@ def get_alchemy_radios():
         cur.close()
 
 
-def create_alchemy_radio(anchor_id, temperature, n_results, enabled=True):
+def create_alchemy_radio(anchor_id, temperature, n_results, enabled=True, vocal_mode='mixed'):
     conn = get_db()
     cur = conn.cursor(cursor_factory=DictCursor)
     try:
         cur.execute(
-            "INSERT INTO alchemy_radios (anchor_id, temperature, n_results, enabled) "
-            "VALUES (%s, %s, %s, %s) RETURNING id, anchor_id, temperature, n_results, enabled",
-            (anchor_id, temperature, n_results, bool(enabled)),
+            "INSERT INTO alchemy_radios (anchor_id, temperature, n_results, enabled, vocal_mode) "
+            "VALUES (%s, %s, %s, %s, %s) RETURNING id, anchor_id, temperature, n_results, enabled, vocal_mode",
+            (anchor_id, temperature, n_results, bool(enabled), vocal_mode),
         )
         row = cur.fetchone()
         conn.commit()
@@ -3141,14 +3204,15 @@ def create_alchemy_radio(anchor_id, temperature, n_results, enabled=True):
         cur.close()
 
 
-def update_alchemy_radio(radio_id, temperature, n_results, enabled):
+def update_alchemy_radio(radio_id, temperature, n_results, enabled, vocal_mode=None):
     conn = get_db()
     cur = conn.cursor(cursor_factory=DictCursor)
     try:
         cur.execute(
-            "UPDATE alchemy_radios SET temperature = %s, n_results = %s, enabled = %s "
-            "WHERE id = %s RETURNING id, anchor_id, temperature, n_results, enabled",
-            (temperature, n_results, bool(enabled), radio_id),
+            "UPDATE alchemy_radios SET temperature = %s, n_results = %s, enabled = %s, "
+            "vocal_mode = COALESCE(%s, vocal_mode) "
+            "WHERE id = %s RETURNING id, anchor_id, temperature, n_results, enabled, vocal_mode",
+            (temperature, n_results, bool(enabled), vocal_mode, radio_id),
         )
         row = cur.fetchone()
         conn.commit()

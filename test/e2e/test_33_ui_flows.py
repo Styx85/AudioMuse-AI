@@ -28,6 +28,8 @@ Main Features:
 * the songs shown equal the recorded expectation (re-record with
   AUDIOMUSE_E2E_RECORD_GOLDEN=1 bash test/e2e/run_local.sh -k ui_flows)
 * a playlist created from the similarity page exists on Navidrome
+* a saved anchor opens in the Alchemy form with its items, is changed and saved
+  over itself, then saved as a copy
 * the Scheduled Tasks page warns, without blocking the save, when two enabled
   schedules share a minute (cron's either-day rule included), then every
   schedule is restored
@@ -40,6 +42,7 @@ import time
 import urllib.parse
 
 import pytest
+from playwright.sync_api import expect
 
 from test.e2e.e2e_helpers import unique_name
 from test.e2e.golden import ASR_TOLERANCE, GOLDEN_DIR, RECORD_ENV, TOLERANCE, Golden, Resolver, differences
@@ -58,7 +61,7 @@ UI_PLAYLIST_STEM = 'ui-similarity'
 UI_PLAYLIST_PREFIX = 'e2e-' + UI_PLAYLIST_STEM
 PICK_TIMEOUT_MS = 20000
 ANSWER_TIMEOUT_MS = 300000
-RENDER_TIMEOUT_S = 15
+RENDER_TIMEOUT_MS = 15000
 ALBUM_OF_THE_WEEK_PLAYLIST = 'Album of the Week by AudioMuse-AI'
 CRON_TICK_TIMEOUT_S = 150
 CRON_PLAYLIST_TIMEOUT_S = 120
@@ -159,9 +162,7 @@ def _pairs(rows):
 
 def _shown(page, container, expected_count):
     rows = page.locator(f'{container} .result-item')
-    deadline = time.monotonic() + RENDER_TIMEOUT_S
-    while rows.count() != expected_count and time.monotonic() < deadline:
-        page.wait_for_timeout(200)
+    expect(rows).to_have_count(expected_count, timeout=RENDER_TIMEOUT_MS)
     shown = []
     for index in range(rows.count()):
         row = rows.nth(index)
@@ -278,6 +279,76 @@ def test_alchemy_at_temperature_zero(flow, lib, ui_golden):
     _clean(problems, '/alchemy')
 
 
+def _edit_anchor(page, name):
+    page.click('#tab-anchors')
+    row = page.locator('#saved-anchors-table-body tr').filter(has=page.get_by_text(name, exact=True))
+    row.locator('.btn-edit-anchor').click()
+    expect(page.locator('#anchor-edit-text')).to_contain_text(name, timeout=PICK_TIMEOUT_MS)
+
+
+def _anchors_named(page, prefix):
+    listed = page.request.get('/api/anchors').json()['anchors']
+    return {anchor['name']: anchor['id'] for anchor in listed if anchor['name'].startswith(prefix)}
+
+
+def test_a_saved_anchor_is_edited_and_copied(flow, lib):
+    page, problems = flow
+    name = unique_name('ui-anchor')
+    tracks = [lib.track('A03'), lib.track('B01')]
+    _open(page, '/alchemy', '#alchemy-form')
+    cards = page.locator('.alchemy-card')
+    cards.nth(1).wait_for(state='attached', timeout=PICK_TIMEOUT_MS)
+    for index, track in enumerate(tracks):
+        card = cards.nth(index)
+        _pick(page, card.locator('input.song'), card.locator('.autocomplete-results .autocomplete-item'), track.title)
+    cards.nth(1).locator('.op-sub').click()
+    page.fill('#subtract_distance_angular_input', '0.12')
+    page.fill('#n_results', '5')
+    try:
+        _submit(page, '#run-alchemy', '/api/alchemy', 'POST')
+        page.fill('#anchor_name_input', name)
+        _submit(page, '#save-anchor-btn', '/api/anchors', 'POST')
+        expect(page.locator('#anchor_name_input')).to_have_value('')
+        saved = _anchors_named(page, name)
+        assert list(saved) == [name]
+
+        page.reload(wait_until='networkidle')
+        _edit_anchor(page, name)
+        expect(cards).to_have_count(2)
+        for index, track in enumerate(tracks):
+            expect(cards.nth(index).locator('.selected-song-name')).to_have_text(f'{track.title} - {track.artist}')
+        expect(cards.nth(0).locator('.op-add')).to_have_class(re.compile('active'))
+        expect(cards.nth(1).locator('.op-sub')).to_have_class(re.compile('active'))
+        expect(page.locator('#subtract_distance_angular_input')).to_have_value('0.12')
+        cards.nth(1).locator('.card-close').click()
+        _submit(page, '#run-alchemy', '/api/alchemy', 'POST')
+        expect(page.locator('#anchor_name_input')).to_have_value(name)
+        expect(page.locator('#anchor-save-hint')).to_contain_text('updates it and its radio')
+        _submit(page, '#save-anchor-btn', '/api/anchors', 'POST')
+        assert _anchors_named(page, name) == saved, 'saving under the same name updates the anchor'
+
+        page.fill('#anchor_name_input', name + '-copy')
+        _submit(page, '#save-anchor-btn', '/api/anchors', 'POST')
+        expect(page.locator('#anchor-edit-text')).to_contain_text(name + '-copy')
+        copies = _anchors_named(page, name)
+        assert copies[name] == saved[name]
+        assert set(copies) == {name, name + '-copy'}
+
+        questions = []
+        page.once('dialog', lambda dialog: (questions.append(dialog.message), dialog.dismiss()))
+        page.fill('#anchor_name_input', name)
+        page.click('#save-anchor-btn')
+        assert len(questions) == 1, questions
+        assert 'already exists' in questions[0]
+        page.click('#stop-anchor-edit-btn')
+        expect(page.locator('#anchor-edit-note')).to_be_hidden()
+        expect(page.locator('#anchor_name_input')).to_have_value('')
+    finally:
+        for anchor_id in _anchors_named(page, name).values():
+            page.request.delete(f'/api/anchors/{anchor_id}')
+    _clean(problems, '/alchemy')
+
+
 def test_text_search(flow, lib, ui_golden, api_golden):
     page, problems = flow
     query = lib.clap_probe['query']
@@ -325,9 +396,7 @@ def test_similar_artists(flow, lib, ui_golden, api_golden):
     answer = _submit(page, '#find-artists-btn', '/api/similar_artists', 'GET')
     names = [row.get('artist') or row.get('name') for row in answer]
     rows = page.locator('#results-table-wrapper tr.artist-row')
-    deadline = time.monotonic() + RENDER_TIMEOUT_S
-    while rows.count() != len(names) and time.monotonic() < deadline:
-        page.wait_for_timeout(200)
+    expect(rows).to_have_count(len(names), timeout=RENDER_TIMEOUT_MS)
     shown = [rows.nth(i).locator('td').first.inner_text().strip() for i in range(rows.count())]
     assert shown == names, (shown, names)
     assert artist not in shown
@@ -338,6 +407,32 @@ def test_similar_artists(flow, lib, ui_golden, api_golden):
         lines = differences([{'artist': row.get('artist'), 'divergence': row.get('divergence')} for row in recorded], ranking)
         assert not lines, lines
     ui_golden.check('similar artists: Airmen of Note, 3 artists', ranking)
+    _clean(problems, '/artist_similarity')
+
+
+def test_similar_artists_with_a_minimum_of_songs_name_the_farthest(flow, lib, page_base_url):
+    page, problems = flow
+    artist = lib.track('E01').album_artist
+    _open(page, '/artist_similarity', '#artist-similarity-form')
+    expect(page.locator('#min_tracks')).to_have_value('1')
+    _pick(page, page.locator('#artist_search'), page.locator('#autocomplete-results .autocomplete-item'), artist)
+    page.fill('#n', '3')
+    page.fill('#min_tracks', '2')
+    answer = _submit(page, '#find-artists-btn', '/api/similar_artists', 'GET')
+    rows = page.locator('#results-table-wrapper tr.artist-row')
+    expect(rows).to_have_count(len(answer), timeout=RENDER_TIMEOUT_MS)
+    shown = [rows.nth(i).locator('td').first.inner_text().strip() for i in range(rows.count())]
+    assert shown == [row['artist'] for row in answer]
+    assert all(row['track_count'] >= 2 for row in answer), answer
+    distances = [row['divergence'] for row in answer]
+    assert distances == sorted(distances)
+    everyone = page.request.get(
+        f'{page_base_url}/api/similar_artists', params={'artist': artist, 'n': 500, 'min_tracks': 2}
+    ).json()
+    farthest = max(everyone, key=lambda row: row['divergence'])['artist']
+    expect(page.locator('#status')).to_have_text(
+        f'Found {len(answer)} similar artists to "{artist}". Farthest artist: {farthest}'
+    )
     _clean(problems, '/artist_similarity')
 
 
@@ -356,6 +451,7 @@ def test_hyperbolic_neighbours(flow, lib, ui_golden, api_golden):
     _clean(problems, '/hyperbolic')
 
 
+@pytest.mark.usefixtures('page_base_url' if os.environ.get(ATTACH_ENV, '').strip() else 'seeded_plays')
 def test_sonic_fingerprint(flow):
     page, problems = flow
     _open(page, '/sonic_fingerprint', '#fingerprint-form')
@@ -427,10 +523,8 @@ def _cron_row(api, task_type):
 def _save_schedules(page, saved):
     page.wait_for_function("!document.getElementById('save-btn').disabled", timeout=PICK_TIMEOUT_MS)
     before = len(saved)
-    page.click('#save-btn')
-    deadline = time.monotonic() + RENDER_TIMEOUT_S * 2
-    while len(saved) == before and time.monotonic() < deadline:
-        page.wait_for_timeout(200)
+    with page.expect_event('dialog', timeout=RENDER_TIMEOUT_MS * 2):
+        page.click('#save-btn')
     assert saved[before:] == ['Saved'], saved
 
 
@@ -510,7 +604,7 @@ def _schedule(page, prefix, cron_expr, enabled=True):
 
 
 def _overlap_warning(page, visible):
-    page.locator('#cron-overlap-warning').wait_for(state='visible' if visible else 'hidden', timeout=RENDER_TIMEOUT_S * 1000)
+    page.locator('#cron-overlap-warning').wait_for(state='visible' if visible else 'hidden', timeout=RENDER_TIMEOUT_MS)
 
 
 def _warns_about(page, *names):
@@ -583,9 +677,7 @@ def test_library_browser_and_its_search(flow, lib, ui_golden):
         _open(page, '/browse', '#browse-title')
     listing = first.value.json()
     rows = page.locator('#browse-tbody tr')
-    deadline = time.monotonic() + RENDER_TIMEOUT_S
-    while rows.count() != len(listing['results']) and time.monotonic() < deadline:
-        page.wait_for_timeout(200)
+    expect(rows).to_have_count(len(listing['results']), timeout=RENDER_TIMEOUT_MS)
     titles = [rows.nth(i).locator('td').nth(1).inner_text().strip() for i in range(rows.count())]
     assert titles == [row.get('title') for row in listing['results']], titles[:5]
     ui_golden.check('library browser: first page of songs', titles)
@@ -597,9 +689,7 @@ def test_library_browser_and_its_search(flow, lib, ui_golden):
     ) as searched:
         page.fill('#browse-q', fragment)
     found = searched.value.json()['results']
-    deadline = time.monotonic() + RENDER_TIMEOUT_S
-    while rows.count() != len(found) and time.monotonic() < deadline:
-        page.wait_for_timeout(200)
+    expect(rows).to_have_count(len(found), timeout=RENDER_TIMEOUT_MS)
     filtered = [rows.nth(i).locator('td').nth(1).inner_text().strip() for i in range(rows.count())]
     assert filtered == [row.get('title') for row in found], filtered
     assert wanted.title in filtered, filtered

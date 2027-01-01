@@ -37,13 +37,14 @@ MODEL_FILES = {
     'CLAP_SAE_MODEL_PATH': 'dclap_sae_k20_d1024_best_decoder.onnx',
     'NEURAL_FINGERPRINT_MODEL_PATH': 'neural_fingerprint.onnx',
     'NEURAL_FINGERPRINT_CODEBOOK_PATH': 'neural_fingerprint_pq.npz',
+    'BEAT_THIS_MODEL_PATH': 'beat_this_small.onnx',
     'LYRICS_GTE_ONNX_PATH': 'gte-multilingual-base-int8.onnx',
     'SILERO_VAD_ONNX_PATH': 'silero_vad.onnx',
 }
 
 MODEL_DIRS = {
     'LYRICS_GTE_TOKENIZER_DIR': 'gte-multilingual-base',
-    'LYRICS_WHISPER_MODEL_DIR': 'whisper-small-onnx',
+    'LYRICS_STUDENT_MODEL_DIR': 'lyrics-student-onnx',
 }
 
 COMPANION_FILES = ('model_epoch_36.onnx.data',)

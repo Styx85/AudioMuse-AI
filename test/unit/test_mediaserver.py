@@ -28,6 +28,58 @@ from unittest.mock import Mock, MagicMock, patch
 import requests
 
 
+class TestMediaServerIdValidation:
+    @pytest.mark.parametrize('value', [
+        'abc123', 'pl-1_x', '550e8400-e29b-41d4-a716-446655440000', '184467', '-94812', 'a..b', 'x' * 300,
+    ])
+    def test_ordinary_ids_pass_unchanged(self, value):
+        from tasks.mediaserver.helper import safe_path_segment
+
+        assert safe_path_segment(value) == value
+
+    def test_a_numeric_id_is_accepted(self):
+        from tasks.mediaserver.helper import safe_path_segment
+
+        assert safe_path_segment(184467) == '184467'
+
+    @pytest.mark.parametrize('value', [
+        'a b', 'a?b', 'a#b', 'a/b', 'a\\b', '100%', 'a+b/c==', 'spotify:track:1', '%2e%2e%2fSystem', 'caf' + chr(0xe9),
+    ])
+    def test_an_unusual_id_is_encoded_into_one_segment(self, value):
+        from urllib.parse import unquote, urlsplit
+        from tasks.mediaserver.helper import safe_path_segment
+
+        sent = requests.Request('GET', f'http://server/Playlists/{safe_path_segment(value)}/Items').prepare().url
+        parts = urlsplit(sent)
+        assert not parts.query and not parts.fragment
+        segments = parts.path.split('/')
+        assert len(segments) == 4
+        assert unquote(segments[2]) == value
+
+    @pytest.mark.parametrize('value', ['', '.', '..', '../Users', '../../System/Info', 'a/../b', 'a\\..\\b', 'a/..'])
+    def test_ids_that_move_to_another_path_are_rejected(self, value):
+        from tasks.mediaserver.helper import safe_path_segment
+
+        with pytest.raises(ValueError):
+            safe_path_segment(value)
+
+    def test_a_traversal_playlist_id_never_reaches_the_provider(self, monkeypatch):
+        from tasks.mediaserver import emby, jellyfin, plex
+
+        def no_request(*args, **kwargs):
+            pytest.fail('a path-like id must not be sent to the media server')
+
+        monkeypatch.setattr(jellyfin.requests, 'get', no_request)
+        monkeypatch.setattr(emby.requests, 'get', no_request)
+        monkeypatch.setattr(plex.requests, 'get', no_request)
+        with pytest.raises(ValueError):
+            jellyfin._fetch_playlist_items('../../System/Info')
+        with pytest.raises(ValueError):
+            emby._fetch_playlist_items('../../System/Info', 'uid', {})
+        with pytest.raises(ValueError):
+            plex.get_playlist_track_ids('../../library/sections')
+
+
 class TestJellyfinAuthHeader:
     def test_builds_authorization_header_from_token(self):
         import config
@@ -541,6 +593,71 @@ class TestNavidromeSelectBestArtist:
 
 
 class TestNavidromeAuthParams:
+    @pytest.mark.parametrize('password', ['', None])
+    @pytest.mark.parametrize('api_key', ['', 'default-server-api-key'])
+    @patch('tasks.mediaserver.navidrome.requests.request')
+    @patch('tasks.mediaserver.navidrome.config')
+    def test_instant_playlist_default_user_with_optional_password(
+        self, mock_config, mock_request, password, api_key
+    ):
+        from tasks.mediaserver import context
+        from tasks.mediaserver.navidrome import create_instant_playlist
+
+        mock_config.NAVIDROME_URL = 'http://default:4533'
+        mock_config.NAVIDROME_USER = 'default-user'
+        mock_config.NAVIDROME_PASSWORD = 'default-pass'
+        mock_config.NAVIDROME_API_KEY = api_key
+        mock_response = Mock()
+        mock_response.json.return_value = {
+            'subsonic-response': {
+                'status': 'ok', 'playlist': {'id': 'p1', 'name': 'Mix_instant'},
+            },
+        }
+        mock_request.return_value = mock_response
+
+        with context.use_server(None):
+            result = create_instant_playlist(
+                'Mix', ['song-1'], {'user': 'default-user', 'password': password}
+            )
+
+        assert result['Id'] == 'p1'
+        assert mock_request.call_count == 2
+        for call in mock_request.call_args_list:
+            assert call.args[1].startswith('http://default:4533/rest/')
+            params = call.kwargs['params']
+            if api_key:
+                assert params['apiKey'] == api_key
+                assert 'u' not in params and 'p' not in params
+            else:
+                assert params['u'] == 'default-user'
+                assert params['p'] == 'enc:' + 'default-pass'.encode('utf-8').hex()
+                assert 'apiKey' not in params
+
+    @pytest.mark.parametrize('user_creds,server', [
+        ({'user': 'other-user', 'password': ''}, None),
+        ({'url': 'http://other:4533', 'user': 'default-user', 'password': ''}, None),
+        ({'user': 'default-user', 'password': ''}, {'creds': {'user': 'default-user'}}),
+    ])
+    @patch('tasks.mediaserver.navidrome.requests.request')
+    @patch('tasks.mediaserver.navidrome.config')
+    def test_partial_credentials_do_not_reuse_another_user_or_servers_secrets(
+        self, mock_config, mock_request, user_creds, server
+    ):
+        from tasks.mediaserver import context
+        from tasks.mediaserver.navidrome import _navidrome_request_ex
+
+        mock_config.NAVIDROME_URL = 'http://default:4533'
+        mock_config.NAVIDROME_USER = 'default-user'
+        mock_config.NAVIDROME_PASSWORD = 'default-pass'
+        mock_config.NAVIDROME_API_KEY = 'default-server-api-key'
+
+        with context.use_server(server):
+            data, err = _navidrome_request_ex('ping', user_creds=user_creds)
+
+        assert data is None
+        assert err['kind'] == 'config'
+        mock_request.assert_not_called()
+
     @patch('tasks.mediaserver.navidrome.config')
     def test_generates_hex_encoded_password(self, mock_config):
         from tasks.mediaserver.navidrome import get_navidrome_auth_params
@@ -1838,6 +1955,67 @@ class TestDispatcherAutomaticPlaylistDeletion:
         assert 'nav2' in deleted_ids
 
 
+class TestLyrionFolderSelection:
+    IN = 'file:///music/Artist%20A/Album%20X/01.flac'
+    OUT = 'file:///music/Other/02.flac'
+
+    @staticmethod
+    def _server(monkeypatch, urls, selection):
+        from tasks.mediaserver import lyrion
+
+        tracks = [{'id': n, 'title': f'Track {n}', 'album_id': 7, 'url': url} for n, url in enumerate(urls, 1)]
+
+        def jsonrpc(method, params, **kwargs):
+            if method == 'albums':
+                return {'albums_loop': [{'id': 7, 'album': 'Album X'}], 'count': 1}
+            return {'titles_loop': tracks}
+
+        monkeypatch.setattr(lyrion, '_jsonrpc_request', jsonrpc)
+        monkeypatch.setattr(lyrion.config, 'MUSIC_LIBRARIES', selection)
+        return lyrion
+
+    @staticmethod
+    def _analysed_and_kept(lyrion):
+        albums = lyrion.get_recent_albums(0)
+        analysed = [t['url'] for t in lyrion.get_tracks_from_album(7)] if albums else []
+        kept = [s['url'] for s in lyrion.get_all_songs()]
+        return analysed, kept
+
+    @pytest.mark.parametrize(('urls', 'selection', 'expected'), [
+        ([IN, OUT], 'Artist A', [IN]),
+        ([IN, OUT], 'file:///music/Artist%20A', [IN]),
+        ([IN, OUT], '/music/Artist A/Album X', [IN]),
+        ([IN, OUT], 'artist%20a', [IN]),
+        ([IN, OUT], 'Other', [OUT]),
+        ([IN, OUT], 'Artist', []),
+        (['file:///music/Band%20&%20Co,%20Vol%201/01.flac', OUT], 'file:///music/Band%20&%20Co%2C%20Vol%201',
+         ['file:///music/Band%20&%20Co,%20Vol%201/01.flac']),
+        (['file:///music/Band%20&%20Co,%20Vol%201/01.flac', OUT], 'file:///music/Band%20&%20Co%2C%20Vol%201,Other',
+         ['file:///music/Band%20&%20Co,%20Vol%201/01.flac', OUT]),
+        (['file:///music/Caf%C3%A9%20Mix/01.flac'], 'Caf\u00e9 Mix', ['file:///music/Caf%C3%A9%20Mix/01.flac']),
+        (['file:///C:/Music/Caf%E9%20Mix/01.flac'], 'file:///C:/Music/Caf%E9%20Mix', ['file:///C:/Music/Caf%E9%20Mix/01.flac']),
+        (['spotify://track:0000000000000000000000', IN], 'Artist A', [IN]),
+    ])
+    def test_analysis_and_cleaning_pick_the_same_tracks(self, monkeypatch, urls, selection, expected):
+        lyrion = self._server(monkeypatch, urls, selection)
+        assert self._analysed_and_kept(lyrion) == (expected, expected)
+
+    def test_album_whose_first_tracks_are_elsewhere_is_found(self, monkeypatch):
+        others = [f'file:///music/Other/{n:02d}.flac' for n in range(30)]
+        lyrion = self._server(monkeypatch, others + [self.IN], 'Artist A')
+        assert self._analysed_and_kept(lyrion) == ([self.IN], [self.IN])
+
+    def test_no_selection_keeps_every_track(self, monkeypatch):
+        lyrion = self._server(monkeypatch, [self.IN, self.OUT], '')
+        assert lyrion.get_recent_albums(0) == [{'Id': 7, 'Name': 'Album X'}]
+        assert self._analysed_and_kept(lyrion) == ([self.IN, self.OUT], [self.IN, self.OUT])
+
+    def test_another_server_gets_the_whole_album(self, monkeypatch):
+        lyrion = self._server(monkeypatch, [self.IN, self.OUT], 'Artist A')
+        tracks = lyrion.get_tracks_from_album(7, user_creds={'url': 'http://other-lms:9000'})
+        assert [t['url'] for t in tracks] == [self.IN, self.OUT]
+
+
 class TestLyrionJsonRpcRequest:
     @patch('tasks.mediaserver.lyrion.requests.Session')
     @patch('tasks.mediaserver.lyrion.config')
@@ -2403,6 +2581,54 @@ class TestEmbyGetTracksFromAlbum:
         assert 'standalone_' not in call_url, "Should NOT include 'standalone_' prefix in API call"
 
 
+class TestEmbyCreateInstantPlaylist:
+    @pytest.mark.parametrize('bound', [False, True])
+    @pytest.mark.parametrize('user_creds,expected_user_id', [
+        ({'user_identifier': 'default-user', 'token': ''}, 'default-user'),
+        ({'user_identifier': 'Listener', 'token': ''}, 'listener-id'),
+        ({'user_identifier': 'listener-id', 'token': 'explicit-token'}, 'listener-id'),
+        ({'user_id': 'explicit-id', 'token': ''}, 'explicit-id'),
+        (None, None),
+    ])
+    @patch('tasks.mediaserver.emby.requests.get')
+    @patch('tasks.mediaserver.emby.requests.post')
+    @patch('tasks.mediaserver.emby.config')
+    def test_uses_requested_account_and_selected_servers_token(
+        self, mock_config, mock_post, mock_get, bound, user_creds, expected_user_id
+    ):
+        from tasks.mediaserver import context
+        from tasks.mediaserver.emby import create_instant_playlist
+
+        mock_config.EMBY_URL = 'http://default:8096'
+        mock_config.EMBY_USER_ID = 'default-user'
+        mock_config.EMBY_TOKEN = 'default-token'
+        selected = {
+            'url': 'http://secondary:8096', 'user_id': 'secondary-user', 'token': 'secondary-token',
+        } if bound else {
+            'url': mock_config.EMBY_URL,
+            'user_id': mock_config.EMBY_USER_ID,
+            'token': mock_config.EMBY_TOKEN,
+        }
+        mock_get.return_value.json.return_value = [{'Name': 'Listener', 'Id': 'listener-id'}]
+        mock_post.return_value.json.return_value = {'Id': 'new-playlist'}
+
+        with context.use_server({'creds': selected} if bound else None):
+            result = create_instant_playlist('Mix', ['song-1'], user_creds)
+
+        assert result == {'Id': 'new-playlist'}
+        assert mock_post.call_count == 1
+        url = mock_post.call_args.args[0]
+        assert url.startswith(selected['url'] + '/emby/Playlists?')
+        assert f"&UserId={expected_user_id or selected['user_id']}&" in url
+        token = (user_creds or {}).get('token') or selected['token']
+        assert mock_post.call_args.kwargs['headers'] == {'X-Emby-Token': token}
+        if (user_creds or {}).get('user_identifier'):
+            assert mock_get.call_args.args[0] == selected['url'] + '/emby/Users'
+            assert mock_get.call_args.kwargs['headers'] == {'X-Emby-Token': token}
+        else:
+            mock_get.assert_not_called()
+
+
 class TestEmbyCreatePlaylist:
     @patch('tasks.mediaserver.emby.requests.post')
     @patch('tasks.mediaserver.emby.config')
@@ -2624,6 +2850,7 @@ class TestLyrionListLibraries:
         ]
         args, kwargs = mock_rpc.call_args
         assert args[0] == 'musicfolder'
+        assert args[1] == [0, 999999, 'tags:u']
         assert kwargs.get('user_creds') is None
 
     @patch('tasks.mediaserver.lyrion._jsonrpc_request')
@@ -2646,23 +2873,25 @@ class TestLyrionListLibraries:
         ]
 
     @patch('tasks.mediaserver.lyrion._jsonrpc_request')
-    def test_prefers_path_over_name_when_available(self, mock_rpc):
+    def test_shows_the_name_and_saves_the_lyrion_path(self, mock_rpc):
         from tasks.mediaserver.lyrion import list_libraries
 
         mock_rpc.return_value = {
             'folder_loop': [
                 {'id': 10, 'name': 'Music', 'path': '/srv/music'},
-                {'id': 11, 'name': 'Spoken', 'url': '/srv/audiobooks'},
+                {'id': 11, 'filename': 'My Music', 'url': 'file:///srv/My%20Music', 'type': 'folder'},
                 {'id': 12, 'name': 'NoPath'},
+                {'id': 13, 'filename': 'A, B', 'url': 'file:///srv/A,%20B', 'type': 'folder'},
             ]
         }
 
         result = list_libraries()
 
         assert result == [
-            {'id': '10', 'name': '/srv/music'},
-            {'id': '11', 'name': '/srv/audiobooks'},
+            {'id': '10', 'name': 'Music', 'value': '/srv/music'},
+            {'id': '11', 'name': 'My Music', 'value': 'file:///srv/My%20Music'},
             {'id': '12', 'name': 'NoPath'},
+            {'id': '13', 'name': 'A, B', 'value': 'file:///srv/A%2C%20B'},
         ]
 
     @patch('tasks.mediaserver.lyrion._jsonrpc_request')

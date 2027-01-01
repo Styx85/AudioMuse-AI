@@ -199,6 +199,10 @@ APP_CONFIG_RUNTIME_KEYS = {
     'global_cancel_epoch',
 }
 
+OIDC_REVOCATION_KEY_PREFIX = 'oidc-revocation:'
+SESSION_REVOKED_KEY_PREFIX = 'session-revoked:'
+APP_CONFIG_RUNTIME_KEY_PREFIXES = (OIDC_REVOCATION_KEY_PREFIX, SESSION_REVOKED_KEY_PREFIX)
+
 SETUP_BOOTSTRAP_EXCLUDED_KEYS = {
     'DATABASE_URL',
     'POSTGRES_USER',
@@ -212,6 +216,9 @@ SETUP_BOOTSTRAP_EXCLUDED_KEYS = {
     'MEDIASERVER_CONFIG_KEYS',
     'APP_VERSION',
     'APP_CONFIG_RUNTIME_KEYS',
+    'OIDC_REVOCATION_KEY_PREFIX',
+    'SESSION_REVOKED_KEY_PREFIX',
+    'APP_CONFIG_RUNTIME_KEY_PREFIXES',
     # Admin identity lives in audiomuse_users only. Never mirror it into
     # app_config - stale rows there cause deleted admins to resurrect.
     'AUDIOMUSE_USER',
@@ -266,8 +273,9 @@ SETUP_BOOTSTRAP_EXCLUDED_KEYS = {
     'CLAP_SAE_ENCODER_PATH',
     'CLAP_SAE_MODEL_PATH',
     'CLAP_SAE_CONCEPTS_PATH',
+    'BEAT_THIS_MODEL_PATH',
     'LYRICS_MODEL_DIR',
-    'LYRICS_WHISPER_MODEL_DIR',
+    'LYRICS_STUDENT_MODEL_DIR',
     'LYRICS_DEFAULT_TOPIC_EMBEDDING_CACHE_DIR',
     'CLAP_OTHER_FEATURES_CACHE_DIR',
     'CLAP_OTHER_FEATURES_CACHE_FILE',
@@ -347,7 +355,7 @@ SETUP_BOOTSTRAP_EXCLUDED_KEYS = {
 }
 
 # --- General Constants (Read from Environment Variables where applicable) ---
-APP_VERSION = "v3.7.1"
+APP_VERSION = "v3.9.0"
 MAX_DISTANCE = float(os.environ.get("MAX_DISTANCE", "0.5"))
 MAX_SONGS_PER_CLUSTER = int(os.environ.get("MAX_SONGS_PER_CLUSTER", "0"))
 MAX_SONGS_PER_ARTIST = int(os.getenv("MAX_SONGS_PER_ARTIST", "3")) # Max songs per artist in similarity results and clustering
@@ -355,6 +363,10 @@ MAX_SONGS_PER_ARTIST = int(os.getenv("MAX_SONGS_PER_ARTIST", "3")) # Max songs p
 SIMILARITY_ELIMINATE_DUPLICATES_DEFAULT = os.environ.get("SIMILARITY_ELIMINATE_DUPLICATES_DEFAULT", "True").lower() == 'true'
 # Default behavior for radius similarity mode. Can be toggled via environment variable.
 SIMILARITY_RADIUS_DEFAULT = os.environ.get("SIMILARITY_RADIUS_DEFAULT", "True").lower() == 'true'
+# Where every page's Instrumental switch starts, and the mode of the scheduled
+# Sonic Fingerprint: mixed, instrumental_only or vocals_only.
+# API calls without vocal_mode stay Mixed and each radio keeps its own mode.
+INSTRUMENTAL_FILTER_DEFAULT = os.environ.get("INSTRUMENTAL_FILTER_DEFAULT", "mixed").strip().lower()
 # Default result count when the similarity APIs are called without an explicit
 # count. Each mirrors the value its page ships in its own input box.
 SIMILARITY_DEFAULT_N_RESULTS = int(os.environ.get("SIMILARITY_DEFAULT_N_RESULTS", "50"))
@@ -479,7 +491,7 @@ CLUSTERING_MAX_STALL_GIVE_UPS = int(os.environ.get("CLUSTERING_MAX_STALL_GIVE_UP
 
 # --- Batching Constants for Analysis ---
 REBUILD_INDEX_BATCH_SIZE = int(os.environ.get("REBUILD_INDEX_BATCH_SIZE", "1000")) # Rebuild IVF index after this many albums are analyzed.
-AUDIO_LOAD_TIMEOUT = int(os.getenv("AUDIO_LOAD_TIMEOUT", "600")) # Timeout in seconds for loading a single audio file.
+AUDIO_LOAD_TIMEOUT = int(os.getenv("AUDIO_LOAD_TIMEOUT", "600")) # Timeout in seconds for loading a single audio file (0 = no limit).
 AUDIO_MIN_DECODED_FRACTION = float(os.getenv("AUDIO_MIN_DECODED_FRACTION", "0.5")) # Applies to the PyAV fallback only, never to a plain librosa load. When PyAV has to skip corrupt packets, at least this fraction of the duration the container declares must survive, otherwise the track counts as not decodable and is marked as such.
 ANALYSIS_MONITOR_DB_INTERVAL = int(os.environ.get("ANALYSIS_MONITOR_DB_INTERVAL", "10")) # Min seconds between DB child-status reconciliations in the analysis monitor (0 = every poll; active jobs drain via the queue every poll regardless).
 
@@ -1033,10 +1045,22 @@ HYPERBOLIC_JOURNEY_CANDIDATES_PER_STEP = int(os.environ.get("HYPERBOLIC_JOURNEY_
 CLAP_ENABLED = os.environ.get("CLAP_ENABLED", "true").lower() == "true"
 # Lyrics analysis feature toggle. When false, the lyrics step is skipped entirely.
 LYRICS_ENABLED = os.environ.get("LYRICS_ENABLED", "true").lower() == "true"
-# When true, look up lyrics from user-configured external APIs before falling back to Whisper-small ASR.
+# When true, look up lyrics from user-configured external APIs before falling back to the audio.
 LYRICS_API_ENABLE = os.environ.get("LYRICS_API_ENABLE", "true").lower() == "true"
+# When true, a song without written lyrics is listened to: the lyrics student hears
+# the lyrics embedding in the audio.
 LYRICS_ASR_ENABLE = os.environ.get("LYRICS_ASR_ENABLE", "true").lower() == "true"
-LYRICS_MUSICNN_SKIP = os.environ.get("LYRICS_MUSICNN_SKIP", "true").lower() == "true"
+# How sure the lyrics student must be that somebody sings (0 to 1). Below this the
+# song is treated as instrumental and gets the instrumental sentinel. At 0.7 about
+# 99% of the songs with lyrics are kept and 95% of the instrumental ones recognised.
+LYRICS_STUDENT_MIN_SINGING = float(os.environ.get("LYRICS_STUDENT_MIN_SINGING", "0.7"))
+# From this value on the lyrics student is trusted alone. Between the two values the
+# voice detection (VAD_VOICE_RECOGNITION) decides if the song is instrumental.
+LYRICS_STUDENT_SURE_SINGING = float(os.environ.get("LYRICS_STUDENT_SURE_SINGING", "0.9"))
+# Free memory (GB) needed to load the lyrics student. With less it is not loaded and the
+# song is stored as instrumental, so it is not analyzed again at every run.
+LYRICS_STUDENT_MIN_FREE_RAM_GB = float(os.environ.get("LYRICS_STUDENT_MIN_FREE_RAM_GB", "1.5"))
+LYRICS_MUSICNN_SKIP = os.environ.get("LYRICS_MUSICNN_SKIP", "false").lower() == "true"
 # Timeout (seconds) for fetching embedded lyrics from the configured media server
 # (Jellyfin / Emby / Navidrome / Lyrion). Increase if your server fetches lyrics
 # on-the-fly via plugins (e.g. Navidrome lyrics plugins) that may take several
@@ -1047,7 +1071,7 @@ MUSICSERVER_LYRICS_TIMEOUT = float(os.environ.get("MUSICSERVER_LYRICS_TIMEOUT", 
 # The URL is either a base URL (artist/title are appended as <artist_param>=...&<title_param>=...)
 # or a template with {artist} and {title} placeholders, e.g. "https://example.com/{artist}/{title}".
 # Slot 1 defaults to LRCLIB (the free lyrics database Music Assistant also uses), so lyrics
-# are fetched instead of transcribed with Whisper for most known songs. Set it to "" to disable.
+# are fetched instead of derived from the audio for most known songs. Set it to "" to disable.
 LYRICS_API_1_URL_TEMPLATE  = os.environ.get(
     "LYRICS_API_1_URL_TEMPLATE", "https://lrclib.net/api/get"
 )
@@ -1064,36 +1088,26 @@ LYRICS_API_2_LYRICS_FIELD  = os.environ.get("LYRICS_API_2_LYRICS_FIELD",  "lyric
 LYRICS_API_2_APIKEY_PARAM  = os.environ.get("LYRICS_API_2_APIKEY_PARAM",  "")
 LYRICS_API_2_APIKEY_VALUE  = os.environ.get("LYRICS_API_2_APIKEY_VALUE",  "")
 LYRICS_API_2_TIMEOUT       = float(os.environ.get("LYRICS_API_2_TIMEOUT",   "5.0"))
-# Beam search width for the Whisper-small ASR decoder. 1 = pure greedy
-# (fastest, most error-prone), 2 = sweet spot (catches stuck-loop
-# attractors at ~2x greedy cost), 5 = Whisper-upstream default (max
-# quality, ~5x cost). Each extra beam adds one decoder.run per generated
-# token plus its own KV cache (~30-80 MB at a full 30 s chunk).
-LYRICS_ASR_BEAM_SIZE = int(os.environ.get("LYRICS_ASR_BEAM_SIZE", "5"))
-# ONNX intra-op threads for Whisper transcription: -1 = a third of the usable cores
-# (default, leaves room for the other analysis models), 0 = let ONNX Runtime decide,
-# N = exactly N threads. Transcription dominates analysis time when lyrics are on.
-LYRICS_WHISPER_INTRA_OP_THREADS = int(os.environ.get("LYRICS_WHISPER_INTRA_OP_THREADS", "-1") or -1)
 LYRICS_ASR_MIN_AVG_LOGPROB = float(os.environ.get("LYRICS_ASR_MIN_AVG_LOGPROB", "-1.0"))
 LYRICS_ASR_NON_ENGLISH_MIN_LOGPROB = float(os.environ.get("LYRICS_ASR_NON_ENGLISH_MIN_LOGPROB", "-0.85"))
 # Root the image unpacks its model bundles under. Every model directory below
 # defaults inside it, so the path is written here once and referenced after.
 LYRICS_MODEL_DIR = os.environ.get("LYRICS_MODEL_DIR", "/app/model")
-# Where the Whisper-small ONNX bundle (encoder + merged decoder +
-# tokenizer files) is extracted. Pre-bundled in the official Docker
-# image from lyrics_model_whisper.tar.gz (project release).
-LYRICS_WHISPER_MODEL_DIR = os.environ.get(
-    "LYRICS_WHISPER_MODEL_DIR",
-    os.path.join(LYRICS_MODEL_DIR, "whisper-small-onnx"),
+# Where the lyrics student (Whisper-small encoder + the student that turns what it
+# hears into a lyrics embedding) is extracted. Pre-bundled in the official Docker
+# image and the native apps from lyrics_model_student_v2.tar.gz (project release).
+LYRICS_STUDENT_MODEL_DIR = os.environ.get(
+    "LYRICS_STUDENT_MODEL_DIR",
+    os.path.join(LYRICS_MODEL_DIR, "lyrics-student-onnx"),
 )
 LYRICS_MAX_SONGS_TO_ANALYZE = 1000
 LYRICS_SUPPORTED_AUDIO_EXTENSIONS = {
     '.wav', '.mp3', '.m4a', '.flac', '.ogg', '.opus', '.aac', '.aiff', '.aif', '.mp4'
 }
-# Minimum seconds of voiced audio Silero VAD must detect for a track to be
-# sent to Whisper. Below this, the song is treated as instrumental and the
-# instrumental embedding sentinel is used instead. Setting this very high
-# effectively disables Whisper transcription for most tracks.
+# Minimum seconds of voiced audio Silero VAD must detect in a song. Below this, the
+# song is treated as instrumental and the instrumental embedding sentinel is used
+# instead. It decides when the lyrics student is unsure, and always before the ASR
+# backend of a plugin.
 VAD_VOICE_RECOGNITION = int(os.environ.get("VAD_VOICE_RECOGNITION", "25"))
 
 LYRICS_DEFAULT_SAMPLE_RATE = 16000
@@ -1141,7 +1155,7 @@ LYRICS_CJK_SCRIPT_MIN_RATIO = float(os.environ.get("LYRICS_CJK_SCRIPT_MIN_RATIO"
 # tables) afterwards for consistency.
 LYRICS_GTE_MAX_TOKENS = int(os.environ.get("LYRICS_GTE_MAX_TOKENS", "512"))
 
-# Silero VAD tuning for the lyrics ASR pre-pass (16 kHz only). The retry floor is
+# Silero VAD tuning for the voice check of the lyrics (16 kHz only). The retry floor is
 # a second, more permissive threshold tried only when the primary pass finds no
 # speech. Durations are in milliseconds.
 LYRICS_VAD_THRESHOLD = float(os.environ.get("LYRICS_VAD_THRESHOLD", "0.2"))
@@ -1391,6 +1405,54 @@ RECORDING_SEARCH_TARGET_LEVEL_DB = float(os.environ.get("RECORDING_SEARCH_TARGET
 # Seconds the neural fingerprint pack and its encoder session stay loaded in the web
 # process after the last recording search before they are unloaded to free RAM.
 RECORDING_SEARCH_WARMUP_DURATION = int(os.environ.get("RECORDING_SEARCH_WARMUP_DURATION", "300"))
+
+# Prefer this audible tail; ending recovery may use some of it after quality checks.
+SMART_FADE_END_MARGIN_SECONDS = float(os.environ.get("SMART_FADE_END_MARGIN_SECONDS", "2"))
+SMART_FADE_SEARCH_SECONDS = float(os.environ.get("SMART_FADE_SEARCH_SECONDS", "32"))
+SMART_FADE_ENERGY_DROP_DB = float(os.environ.get("SMART_FADE_ENERGY_DROP_DB", "3"))
+# Recover this much source audio in total through small, quality-checked cue shifts.
+SMART_FADE_RECOVER_SECONDS = float(os.environ.get("SMART_FADE_RECOVER_SECONDS", "4"))
+# Additional ending-only recovery toward the requested cue, retaining a small tail.
+SMART_FADE_END_RECOVER_SECONDS = float(os.environ.get("SMART_FADE_END_RECOVER_SECONDS", "4"))
+# Keep small loudness/peak and energy records, keyed by audio content; 0 disables.
+SMART_FADE_LEVEL_CACHE_SIZE = int(os.environ.get("SMART_FADE_LEVEL_CACHE_SIZE", "128"))
+SMART_FADE_IDLE_SECONDS = int(os.environ.get("SMART_FADE_IDLE_SECONDS", "300"))
+# Bound cuts into the audible opening and long vocal overlaps, retaining a sustained blend.
+SMART_FADE_ENTRY_LIMIT_SECONDS = float(os.environ.get("SMART_FADE_ENTRY_LIMIT_SECONDS", "12"))
+SMART_FADE_VOCAL_MIX_SECONDS = float(os.environ.get("SMART_FADE_VOCAL_MIX_SECONDS", "14"))
+SMART_FADE_VOCAL_DUCK_DB = float(os.environ.get("SMART_FADE_VOCAL_DUCK_DB", "6"))
+# Extra outgoing mids reduction late in a vocal clash; highs and fader use half.
+SMART_FADE_VOCAL_TAIL_DB = float(os.environ.get("SMART_FADE_VOCAL_TAIL_DB", "6"))
+# Transitions smart fade may choose (setup wizard, Smart Fade). The default crossfade is
+# always on. A transition switched off gives its pair the next one that fits: a lock tries
+# the percussion mix, the beat rise, then the beat mix; without one (or with all three
+# off) the pair plays at its own speed as an EQ blend, filter rise, vocal handoff or the
+# crossfade. With the vocal handoff off the crossfade never filters the voices.
+SMART_FADE_BEAT_MIX_ENABLED = os.environ.get("SMART_FADE_BEAT_MIX_ENABLED", "true").lower() == "true"
+SMART_FADE_BEAT_RISE_ENABLED = os.environ.get("SMART_FADE_BEAT_RISE_ENABLED", "true").lower() == "true"
+SMART_FADE_PERCUSSION_MIX_ENABLED = os.environ.get("SMART_FADE_PERCUSSION_MIX_ENABLED", "true").lower() == "true"
+SMART_FADE_EQ_BLEND_ENABLED = os.environ.get("SMART_FADE_EQ_BLEND_ENABLED", "true").lower() == "true"
+SMART_FADE_FILTER_RISE_ENABLED = os.environ.get("SMART_FADE_FILTER_RISE_ENABLED", "true").lower() == "true"
+SMART_FADE_VOCAL_HANDOFF_ENABLED = os.environ.get("SMART_FADE_VOCAL_HANDOFF_ENABLED", "true").lower() == "true"
+# Smart Fade Advanced (setup wizard, Machine Learning Models; needs the neural fingerprint).
+# On: the analysis saves each song's beats, BPM and keys (overlapping 8-second windows,
+# intro, outro), about 6 s for a 4-minute song, and the next run revisits every song once.
+# Off, or for a song not revisited yet: the song-wide tempo and key and the online tracker.
+SMART_FADE_ADVANCED = os.environ.get("SMART_FADE_ADVANCED", "false").lower() == "true"
+SMART_FADE_DJUSTIFY = os.environ.get("SMART_FADE_DJUSTIFY", "true").lower() == "true"
+# Beat and downbeat tracker of smart fade: the transition runs it on its two 30-second
+# windows, and the analysis over the whole song with SMART_FADE_ADVANCED (Beat This! small,
+# ISMIR 2024, code and weights under the MIT licence; exported by
+# scripts/onnx_export/export_beat_this_to_onnx.py), downloaded from the model release.
+# Without it a pair has no known bar position and plays the default crossfade.
+BEAT_THIS_MODEL_PATH = os.environ.get("BEAT_THIS_MODEL_PATH", "/app/model/beat_this_small.onnx")
+
+# --- Song demo ---
+# Seconds of each song the song player plays when Demo is ticked, around its chorus
+# or drop (also POST /api/demo's length when the request sends none). At least 5; a
+# song that is not longer plays whole. 30 s holds a chorus most often on songs with
+# hand-made section labels; 60 and 100 s gain little.
+SONG_DEMO_SECONDS = float(os.environ.get("SONG_DEMO_SECONDS", "30"))
 
 # Duration (in seconds) to keep the gte-multilingual-base lyrics-search model
 # loaded after last use. Auto-unloads after this idle period to free RAM.
@@ -1647,10 +1709,10 @@ CRON_RETRY_MAX_MINUTES = int(os.environ.get("CRON_RETRY_MAX_MINUTES", "240")) # 
 CRON_RETRY_INTERVAL_MINUTES = int(os.environ.get("CRON_RETRY_INTERVAL_MINUTES", "10")) # Minutes between re-attempts of blocked scheduled runs
 
 # --- Database Cleaning Safety ---
-CLEANING_SAFETY_LIMIT = int(os.environ.get("CLEANING_SAFETY_LIMIT", "100"))  # Max orphaned albums (on no server) deleted from the catalogue in one cleaning run; the next run deletes the next ones
-# When true, cleaning also DELETES catalogue rows bound to no server (orphans); when false it only
-# unbinds each server's stale mappings and leaves the catalogue untouched. Default false; the cleaning
-# page has a per-run checkbox to enable it for a single run without changing this default.
+# Per-run album caps for unbinding stale server mappings and for deleting orphans.
+CLEANING_SAFETY_LIMIT = int(os.environ.get("CLEANING_SAFETY_LIMIT", "100"))
+# Enables deletion of catalogue tracks bound to no server during scheduled cleaning.
+# The manual cleaning checkbox starts with this value and can override it for one run.
 CLEANING_CATALOGUE = os.environ.get("CLEANING_CATALOGUE", "False").lower() == "true"
 # --- Stratified Sampling Constants (New) ---
 # Genres for which to enforce equal representation during stratified sampling
@@ -1707,6 +1769,15 @@ DUPLICATE_DISTANCE_THRESHOLD_HYPERBOLIC = float(os.getenv("DUPLICATE_DISTANCE_TH
 # 0.12% of real neighbours (nothing at all on real text queries) and catches 75% of known
 # same-recording pairs. 0.02 would catch 90% but costs 0.67%, over the audio budget.
 DUPLICATE_DISTANCE_THRESHOLD_COSINE_CLAP = float(os.getenv("DUPLICATE_DISTANCE_THRESHOLD_COSINE_CLAP", "0.01"))
+# Search by Recording, Search by Song tab: two songs are the same song when the cosine
+# distance between their whole-song neural fingerprints (the mean of every half-second row)
+# is under this AND sliding a 20 s piece of one along the other confirms it (alignment score
+# 0.5, the by_track measure). Every kept song is compared, not a lookback: the fingerprint
+# ranking puts copies far apart. Measured on 20 real 100-song lists (101,000 pairs): 0.25
+# (cosine 0.75) drops every same title and author copy, 10 of 18 other versions (remix,
+# extended, instrumental) and no unrelated song; the two different-title drops were the same
+# piece under another title. 0.30 also drops one unrelated song. 0.0 disables it.
+DUPLICATE_DISTANCE_THRESHOLD_NEURAL_FINGERPRINT = float(os.getenv("DUPLICATE_DISTANCE_THRESHOLD_NEURAL_FINGERPRINT", "0.25"))
 # Max track-length difference (seconds) for two same-embedding tracks to count as the SAME
 # recording for catalogue identity. Tightened to 1s: two songs that merely sound alike but
 # differ in length by more than this are kept separate. Unknown duration = not the same.
@@ -1823,9 +1894,68 @@ API_TOKEN = os.environ.get("API_TOKEN", "")
 # Note: the warning for missing JWT_SECRET is emitted in app.py after logging is configured
 JWT_SECRET = os.environ.get("JWT_SECRET", "")
 
+def _env_flag(name, default):
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() not in ("0", "false", "no", "off")
+
+
 # Enable or disable authentication independently of whether credentials are set.
 # Default is True to preserve the current secure behavior.
-AUTH_ENABLED = os.environ.get("AUTH_ENABLED", "True").lower() == "true"
+AUTH_ENABLED = _env_flag("AUTH_ENABLED", True)
+
+# --- Single sign-on (OIDC) ---
+# Keep the provider defaults together so disabling SSO can forget every saved
+# provider value and the wizard can start from a clean configuration again.
+_OIDC_PROVIDER_DEFAULTS = {
+    'OIDC_ISSUER_URL': '',
+    'OIDC_CLIENT_ID': '',
+    'OIDC_CLIENT_SECRET': '',
+    'OIDC_SCOPES': 'openid profile email',
+    'OIDC_USERNAME_CLAIM': 'preferred_username',
+    'OIDC_GROUPS_CLAIM': 'groups',
+    'OIDC_USER_GROUP': 'audiomuseai-users',
+    'OIDC_ADMIN_GROUP': 'audiomuseai-admin',
+    'OIDC_BUTTON_LABEL': 'Sign in with SSO',
+    'OIDC_REDIRECT_URI': '',
+    'OIDC_CA_CERT': '',
+    'OIDC_VERIFY_TLS': True,
+}
+# Optional login through an external OpenID Connect (OIDC) provider. Only used
+# when AUTH_ENABLED is True; local password login stays.
+OIDC_ENABLED = os.environ.get("OIDC_ENABLED", "False").lower() == "true"
+# Issuer URL of the provider, e.g. https://auth.example.com/application/o/audiomuse/
+OIDC_ISSUER_URL = os.environ.get("OIDC_ISSUER_URL", _OIDC_PROVIDER_DEFAULTS['OIDC_ISSUER_URL'])
+# Client ID registered at the provider for AudioMuse-AI.
+OIDC_CLIENT_ID = os.environ.get("OIDC_CLIENT_ID", _OIDC_PROVIDER_DEFAULTS['OIDC_CLIENT_ID'])
+# Client secret; blank for a public client.
+OIDC_CLIENT_SECRET = os.environ.get("OIDC_CLIENT_SECRET", _OIDC_PROVIDER_DEFAULTS['OIDC_CLIENT_SECRET'])
+# Space-separated scopes requested at login.
+OIDC_SCOPES = os.environ.get("OIDC_SCOPES", _OIDC_PROVIDER_DEFAULTS['OIDC_SCOPES'])
+# Claim that becomes the AudioMuse-AI username.
+OIDC_USERNAME_CLAIM = os.environ.get("OIDC_USERNAME_CLAIM", _OIDC_PROVIDER_DEFAULTS['OIDC_USERNAME_CLAIM'])
+# Claim that lists the user's groups.
+OIDC_GROUPS_CLAIM = os.environ.get("OIDC_GROUPS_CLAIM", _OIDC_PROVIDER_DEFAULTS['OIDC_GROUPS_CLAIM'])
+# Only members of either configured group may sign in through OIDC.
+OIDC_USER_GROUP = os.environ.get("OIDC_USER_GROUP", _OIDC_PROVIDER_DEFAULTS['OIDC_USER_GROUP'])
+OIDC_ADMIN_GROUP = os.environ.get("OIDC_ADMIN_GROUP", _OIDC_PROVIDER_DEFAULTS['OIDC_ADMIN_GROUP'])
+# Text of the SSO button on the login page.
+OIDC_BUTTON_LABEL = os.environ.get("OIDC_BUTTON_LABEL", _OIDC_PROVIDER_DEFAULTS['OIDC_BUTTON_LABEL'])
+# Public callback URL registered at the provider; entered in the setup wizard
+# and sent verbatim as redirect_uri.
+OIDC_REDIRECT_URI = os.environ.get("OIDC_REDIRECT_URI", _OIDC_PROVIDER_DEFAULTS['OIDC_REDIRECT_URI'])
+# PEM certificate of an https provider with a self-signed or private-CA certificate;
+# a single certificate is pinned even on an IP it does not name, while a private
+# CA certificate or bundle requires the provider hostname to match.
+OIDC_CA_CERT = os.environ.get("OIDC_CA_CERT", _OIDC_PROVIDER_DEFAULTS['OIDC_CA_CERT'])
+# Check the provider's HTTPS certificate. False accepts any certificate: last resort only.
+OIDC_VERIFY_TLS = _env_flag("OIDC_VERIFY_TLS", bool(_OIDC_PROVIDER_DEFAULTS['OIDC_VERIFY_TLS']))
+# Provider HTTP timeouts (seconds) for OIDC discovery, token, JWKS and userinfo calls.
+# Self-hosted providers on slow hardware or a lossy network can need several seconds
+# just to complete the TCP handshake; raise these instead of disabling certificate checks.
+OIDC_HTTP_CONNECT_TIMEOUT = float(os.environ.get("OIDC_HTTP_CONNECT_TIMEOUT", "10"))
+OIDC_HTTP_READ_TIMEOUT = float(os.environ.get("OIDC_HTTP_READ_TIMEOUT", "30"))
 
 # True once the database overrides and the default music server were projected
 # onto these globals. False means this process is running on env values only.
@@ -1881,7 +2011,7 @@ def _apply_db_overrides():
                 _unusable_rows.append(_key)
                 continue
             # Read the value from the db and override the variable
-            globals()[_key] = _setup_manager.cast_value(globals()[_key], _value)
+            globals()[_key] = _setup_manager.cast_config_value(_key, globals()[_key], _value)
         if _unusable_rows:
             import logging
             logging.getLogger(__name__).warning(
@@ -1923,6 +2053,13 @@ def _apply_db_overrides():
         # env-only values and a later refresh_config() can still heal it.
         import logging
         logging.getLogger(__name__).warning("Could not load config overrides from DB", exc_info=True)
+    finally:
+        # A disabled provider must remain cleared even if old environment
+        # settings or legacy database overrides are present.
+        if not AUTH_ENABLED:
+            globals()['OIDC_ENABLED'] = False
+        if not OIDC_ENABLED:
+            globals().update(_OIDC_PROVIDER_DEFAULTS)
 
 
 _apply_db_overrides()

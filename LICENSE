@@ -668,6 +668,19 @@ the following terms:
    - License: MIT
    - Official Project: https://huggingface.co/FacebookAI/roberta-base
 
+10. BEAT THIS! SMALL MODEL (ONNX export, smart fade beat and downbeat tracking):
+   - License: MIT (code and model weights)
+   - Official Project: https://github.com/CPJKU/beat_this
+   - Includes BS-RoFormer code (adapted in the Beat This! transformer blocks):
+     - License: MIT
+     - Official Project: https://github.com/lucidrains/BS-RoFormer
+
+11. AudioMuse-AI LYRICS STUDENT MODEL (ONNX export, lyrics embedding heard in the audio):
+   - License: AGPLv3
+   - Official Project: https://github.com/NeptuneHub/AudioMuse-AI
+   - Includes the encoder of the WHISPER SMALL MODEL (same weights) and layers that
+     were trained starting from its decoder (see 6 for its license)
+
 To maintain a clear distinction between the open-source code and the 
 model weights, all machine learning models are treated as distinct assets. 
 While these models are pre-embedded within our containerized releases and 

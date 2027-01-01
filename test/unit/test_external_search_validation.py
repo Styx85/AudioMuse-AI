@@ -16,6 +16,8 @@ Main Features:
 * One-character and longer queries pass through to search_tracks_unified verbatim
 * Legacy title/artist params are combined into a single "artist title" query
 * /get_embedding decodes both stored vectors, so the row serializes to JSON
+* /get_score never returns the internal Smart Fade columns (profile and
+  saved transition measurements)
 """
 
 import sys
@@ -85,13 +87,20 @@ class TestSearchQueryValidation:
         assert backend.call_count == 1
         assert backend.call_args.args[0] == 'abc'
 
-    def test_legacy_title_artist_params_build_query(self, ext, client):
+    @pytest.mark.parametrize('params, expected', [
+        ({'title': 'Song 1'}, 'Song 1'),
+        ({'artist': 'Artist A'}, 'Artist A'),
+        ({'title': 'Song 1', 'artist': 'Artist A'}, 'Artist A Song 1'),
+        ({'search_query': '', 'title': 'Song 1'}, 'Song 1'),
+        ({'search_query': 'new', 'artist': 'Artist A', 'title': 'Song 1'}, 'new'),
+    ])
+    def test_legacy_title_artist_params_build_query(self, ext, client, params, expected):
         with patch.object(ext, 'search_tracks_unified', return_value=[]) as backend:
-            resp = client.get('/search', query_string={'title': 'Song 1', 'artist': 'Artist A'})
+            resp = client.get('/search', query_string=params)
         assert resp.status_code == 200
         assert resp.get_json() == []
         assert backend.call_count == 1
-        assert backend.call_args.args[0] == 'Artist A Song 1'
+        assert backend.call_args.args[0] == expected
 
 
 class TestGetEmbeddingDecodesBothVectors:
@@ -120,3 +129,23 @@ class TestGetEmbeddingDecodesBothVectors:
         assert body['embedding'] == [0.5, -1.0]
         assert body['poincare_embedding'] == [0.25, 0.125]
         assert body['item_id'] == 'jellyfin-id'
+
+
+class TestGetScoreKeepsItsPublishedColumns:
+    def test_the_smart_fade_profile_never_reaches_the_answer(self, ext, client):
+        row = {'item_id': 'fp_2abc', 'title': 'Song 1', 'tempo': 120.0,
+               'smart_fade_analysis': {'version': 'v', 'beats': [0.5, 1.0]},
+               'smart_fade_runtime': {'ab': {'version': 1, 'measurements': {}}}}
+        cursor = MagicMock()
+        cursor.fetchone.return_value = row
+        db = MagicMock()
+        db.cursor.return_value.__enter__.return_value = cursor
+        fake_database = types.ModuleType('database')
+        fake_database.get_db = lambda: db
+        fake_context = types.ModuleType('app_server_context')
+        fake_context.provider_echo_id = lambda raw_id: raw_id
+        fake_context.resolve_input_item_id = lambda raw_id: 'fp_2abc'
+        with patch.dict(sys.modules, {'database': fake_database, 'app_server_context': fake_context}):
+            resp = client.get('/get_score', query_string={'id': 'jellyfin-id'})
+        assert resp.status_code == 200
+        assert resp.get_json() == {'item_id': 'jellyfin-id', 'title': 'Song 1', 'tempo': 120.0}

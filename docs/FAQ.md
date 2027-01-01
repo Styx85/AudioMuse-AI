@@ -37,7 +37,7 @@ Find answers to common questions about setting up, configuring, and deploying Au
 <details>
 <summary>How can I make the analysis faster?</summary>
 
-> 1. **Configure a Lyrics API** in the Setup Wizard (or have lyrics on your music server). Whisper ASR is by far the slowest part of the analysis and only runs when no lyrics are found.
+> 1. **Configure a Lyrics API** in the Setup Wizard (or have lyrics on your music server). Listening to the song to understand its lyrics is the slowest part of the analysis and only runs when no lyrics are found.
 > 2. **Add more workers in parallel.** Just deploy another worker container, for example on another PC, using [these worker examples](../deployment/test/). It only needs to reach the database and the music server, see [ARCHITECTURE](ARCHITECTURE.md). This works only with the container version, not with the native apps.
 > 3. **As a last resort, turn off some models** under Machine Learning Models in the Setup Wizard. You lose the features that use them, but everything runs faster. Musicnn alone is enough for the basic features, but we suggest keeping DCLAP too.
 
@@ -134,7 +134,16 @@ Learn how to use AudioMuse-AI effectively, from basic features to advanced funct
 <details>
 <summary>How to reset the Admin password?</summary>
 
-> From AudioMuse-AI v1.0.0, the Admin password is stored encrypted in the database. The only way to reset it is by accessing the PostgreSQL database and deleting it. See the [AUTHENTICATION](./AUTH.md) docs for more details.
+> If another admin can still sign in, they delete and recreate the account in **Administration > Users**.
+>
+> If no admin can sign in, delete the admin accounts in PostgreSQL (replace password, host, port, user and database with yours; `sudo apt install -y postgresql-client` provides `psql`):
+>
+> ```
+> PGPASSWORD=audiomusepassword psql -h 192.168.3.213 -p 5432 -U audiomuse -d audiomusedb \
+>   -c "DELETE FROM app_config WHERE key IN ('AUDIOMUSE_USER','AUDIOMUSE_PASSWORD'); DELETE FROM audiomuse_users WHERE role = 'admin';"
+> ```
+>
+> Then restart the Flask and worker containers: the Setup Wizard asks for a new admin username and password.
 
 </details>
 

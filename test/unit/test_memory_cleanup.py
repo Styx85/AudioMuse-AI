@@ -32,13 +32,12 @@ Main Features:
   a background app context and a request rejected before our before_request ran
   both leave a live request's count alone, and wiring it either of the two wrong
   ways is shown to steal that live request's count
-* No armed timer outlives a test in this file. The idle-trim cases install a REAL
-  IdleUnloadTimer, and monkeypatch restores the real release_memory_to_os when a
-  test ends but cannot stop a thread already armed. Such a thread fired during a
-  LATER test, ran the real _resolve_heap_trim, and raced the ctypes.CDLL call
-  counter in the unresolvable-symbol case, which failed in a full-suite run and
-  passed on its own. The autouse teardown clears the timer's expiry, which is
-  what its worker loop breaks on, and joins the thread
+* No idle timer runs during the idle trim tests: no_idle_timer_running stops
+  every live IdleUnloadTimer worker before and after each one, the test's own
+  and the ones other modules left armed. A 30 s index availability timer from
+  an earlier file fired inside them in CI and hit the patched
+  release_memory_to_os; the unresolvable-symbol case still counts only its own
+  thread's ctypes.CDLL calls
 """
 
 import gc
@@ -368,21 +367,8 @@ class TestAnalyzeAlbumMemoryCleanup:
         assert mock_cuda_cleanup.called
 
 
+@pytest.mark.usefixtures('no_idle_timer_running')
 class TestIdleHeapTrim:
-    @pytest.fixture(autouse=True)
-    def _no_timer_thread_outlives_the_test(self):
-        yield
-        from tasks import memory_utils
-
-        timer = getattr(memory_utils, '_IDLE_TRIM_TIMER', None)
-        if timer is None or not hasattr(timer, 'lock'):
-            return
-        with timer.lock():
-            timer._expiry_time = None
-        thread = getattr(timer, '_timer_thread', None)
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=3.0)
-
     def _armed(self, monkeypatch, window):
         import config
         from tasks import memory_utils
@@ -574,10 +560,10 @@ class TestIdleHeapTrim:
     def test_an_unresolvable_symbol_is_logged_and_cached_as_unavailable(self, monkeypatch):
         import ctypes
         import platform
+        import threading
 
         from tasks import memory_utils
 
-        monkeypatch.setattr(memory_utils, '_HEAP_TRIM', None, raising=False)
         monkeypatch.setattr(platform, 'system', lambda: 'Linux')
         builds = []
 
@@ -586,14 +572,17 @@ class TestIdleHeapTrim:
                 raise AttributeError(name)
 
         def _build(*args, **kwargs):
-            builds.append(1)
+            builds.append(threading.get_ident())
             return _Empty()
 
         monkeypatch.setattr(ctypes, 'CDLL', _build)
+        monkeypatch.setattr(memory_utils, '_HEAP_TRIM', None, raising=False)
 
         assert memory_utils.release_memory_to_os() is False
         assert memory_utils.release_memory_to_os() is False
-        assert builds == [1]
+        assert memory_utils._HEAP_TRIM is False
+        assert builds
+        assert builds.count(threading.get_ident()) <= 1
 
 
 
@@ -725,21 +714,8 @@ class TestBackgroundContextsNeverStarveTheIdleTrim:
             )
 
 
+@pytest.mark.usefixtures('no_idle_timer_running')
 class TestStatusPollsNeverStarveTheIdleTrim:
-    @pytest.fixture(autouse=True)
-    def _no_timer_thread_outlives_the_test(self):
-        yield
-        from tasks import memory_utils
-
-        timer = getattr(memory_utils, '_IDLE_TRIM_TIMER', None)
-        if timer is None or not hasattr(timer, 'lock'):
-            return
-        with timer.lock():
-            timer._expiry_time = None
-        thread = getattr(timer, '_timer_thread', None)
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=3.0)
-
     def _counting(self, monkeypatch, window=60.0):
         import config
         from tasks import memory_utils
@@ -841,6 +817,7 @@ class TestStatusPollsNeverStarveTheIdleTrim:
             ('GET', '/api/active_tasks'),
             ('GET', '/api/last_task'),
             ('GET', '/api/health'),
+            ('GET', '/api/version'),
             ('GET', '/api/status/0b6d6f8e-task'),
         ]
         work = [

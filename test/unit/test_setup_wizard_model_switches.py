@@ -22,7 +22,11 @@ Main Features:
 * MusiCNN is a checked, disabled switch with no flag to submit
 * No model name carries a tooltip any more; the list under the model explains it
 * The flags are no longer listed in ADVANCED_SECTIONS nor rendered as leftovers
-* The Whisper switch is locked whenever the GTE Lyrics switch is off
+* The Lyrics from Audio switch is locked whenever the GTE Lyrics switch is off
+* Smart Fade Advanced is the last model, ships off and is locked while the
+  Neural Fingerprint switch is off
+* A boolean advanced field saved as 'True' counts as unchanged, so Save sends only
+  what the user changed
 """
 
 import os
@@ -32,9 +36,9 @@ REPO_ROOT = os.path.normpath(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..')
 )
 
-MODEL_FLAGS = ('CLAP_ENABLED', 'LYRICS_ENABLED', 'LYRICS_ASR_ENABLE', 'NEURAL_FINGERPRINT_ENABLED')
+MODEL_FLAGS = ('CLAP_ENABLED', 'LYRICS_ENABLED', 'LYRICS_ASR_ENABLE', 'NEURAL_FINGERPRINT_ENABLED', 'SMART_FADE_ADVANCED')
 
-MODELS = ('musicnn', 'clap', 'lyrics', 'whisper', 'neural-fingerprint')
+MODELS = ('musicnn', 'clap', 'lyrics', 'whisper', 'neural-fingerprint', 'smart-fade-advanced')
 
 
 def _read(rel_path):
@@ -144,6 +148,19 @@ def test_the_whisper_switch_is_locked_whenever_the_lyrics_switch_is_off():
     assert "classList.toggle('is-locked', !lyricsOn)" in body
 
 
+def test_smart_fade_advanced_is_the_last_model_ships_off_and_is_locked_while_the_neural_fingerprint_is_off():
+    section = _section(_template())
+    rows = re.findall(r'<div class="ml-model-row[^"]*" data-model="([a-z-]+)">', section)
+    assert rows[-1] == 'smart-fade-advanced'
+    _info, switch = _row(section, 'smart-fade-advanced')
+    assert 'name="SMART_FADE_ADVANCED" value="false"' in switch
+    source = _setup_js()
+    body = source[source.index('function updateModelSwitchDependencies'):source.index('function renderModelSwitches')]
+    assert "modelSwitchFor('SMART_FADE_ADVANCED')" in body
+    assert 'advanced.disabled = !neuralOn' in body
+    assert "classList.toggle('is-locked', !neuralOn)" in body
+
+
 def test_a_disabled_switch_is_greyed_out_by_the_shared_stylesheet():
     css = _read(os.path.join('static', 'style.css'))
     rule = re.search(r'\.toggle-switch input:disabled \+ \.toggle-slider \{(.*?)\}', css, re.DOTALL)
@@ -165,3 +182,13 @@ def test_neural_fingerprint_ships_off_in_config_and_the_wizard_agrees_until_a_sa
     assert "normalizeFlagValue(hidden.defaultValue, 'true')" in render
     assert 'normalizeFlagValue(field.default, shipped)' in render
     assert 'normalizeFlagValue(field.value, fallback)' in render
+
+
+def test_an_untouched_boolean_advanced_field_is_not_sent_again_whatever_the_case_of_its_saved_value():
+    source = _setup_js()
+    field = source[source.index('function createInputField'):source.index('function normalizeFlagValue')]
+    assert "normalized = normalizeFlagValue(raw, '')" in field
+    assert ("input.dataset.originalValue = field.type === 'boolean' ? normalizeFlagValue(original, original) : original"
+            in field)
+    collect = source[source.index('function collectConfigFromForm'):source.index('function testConnection')]
+    assert 'if (original !== undefined && value === original)' in collect

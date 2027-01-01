@@ -45,6 +45,7 @@ REQUIRED = [
     "model/musicnn_prediction.onnx",
     "model/neural_fingerprint.onnx",
     "model/neural_fingerprint_pq.npz",
+    "model/beat_this_small.onnx",
     "model/clap_text_model.onnx",
     "model/model_epoch_36.onnx",
     "model/model_epoch_36.onnx.data",
@@ -52,8 +53,8 @@ REQUIRED = [
     "model/dclap_sae_k20_d1024_best_decoder.onnx",
     "model/silero_vad.onnx",
     "model/gte-multilingual-base-int8.onnx",
-    "model/whisper-small-onnx/encoder_model.onnx",
-    "model/whisper-small-onnx/decoder_model_merged.onnx",
+    "model/lyrics-student-onnx/lyrics_encoder_v2.onnx",
+    "model/lyrics-student-onnx/lyrics_student_v2.onnx",
     "model/gte-multilingual-base/tokenizer.json",
 ]
 
@@ -129,7 +130,7 @@ def assemble():
     repo = _env("GITHUB_REPOSITORY")
     MODEL.mkdir(parents=True, exist_ok=True)
 
-    print(f"==> musicnn + neural fingerprint + CLAP text models (from {model_release})")
+    print(f"==> musicnn + neural fingerprint + beat tracker + CLAP text models (from {model_release})")
     _gh_download(
         model_release,
         repo,
@@ -139,6 +140,7 @@ def assemble():
             "musicnn_prediction.onnx",
             "neural_fingerprint.onnx",
             "neural_fingerprint_pq.npz",
+            "beat_this_small.onnx",
             "clap_text_model.onnx",
         ],
     )
@@ -163,10 +165,10 @@ def assemble():
     _trim_hf_cache()
     _materialize_hf_symlinks()
 
-    print("==> lyrics bundles (whisper / silero / gte)")
+    print("==> lyrics bundles (student / silero / gte)")
     tmp = Path(tempfile.mkdtemp())
     try:
-        bundles = ["lyrics_model_whisper", "lyrics_model_silero_vad", "lyrics_model_gte_vnni"]
+        bundles = ["lyrics_model_student_v2", "lyrics_model_silero_vad", "lyrics_model_gte_vnni"]
         _gh_download(model_release, repo, tmp, [f"{b}.tar.gz" for b in bundles])
         for b in bundles:
             _extract(tmp / f"{b}.tar.gz", MODEL)

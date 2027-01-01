@@ -15,9 +15,10 @@ module per user-facing functionality:
   publishes (default-server swap, provider migration) really stops and starts
   the worker processes and is acknowledged in the database,
 - a real `fpcalc` for Chromaprint,
-- the real lyrics ASR (silero voice detection and Whisper-small, both ONNX) on
+- the real lyrics student (with the Whisper-small encoder, both ONNX) on
   five real CC0 sung tracks (album H of the library); one of them also carries
-  its real public-domain text as an `.lrc` sidecar for the provider path,
+  its real public-domain text as an `.lrc` sidecar for the provider path. It also
+  hears the singer in two clips of other albums (`also_sung` in the manifest),
 - a seed catalogue of a few hundred real songs (see below) so clustering,
   search and the indexes run at a realistic library size.
 
@@ -149,7 +150,8 @@ installs with sudo; without them, run the page smoke from a Windows Python with
   hyperbolic neighbours, sonic fingerprint and the library browser. The rows
   on screen must equal the answer the page received, in order, and the songs
   shown are recorded in `seed/golden/test_33_ui_flows.json`; one flow creates
-  a playlist from the page and reads it back from Navidrome.
+  a playlist from the page and reads it back from Navidrome, another edits a
+  saved alchemy anchor and saves it over itself.
 - `test_pages_smoke.py` (marker `browser`): every page in headless Chromium.
 
 ## Conventions

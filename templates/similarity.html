@@ -120,12 +120,13 @@
                     Number of results:
                     <span class="info-tooltip" tabindex="0">
                         <span class="info-icon"></span>
-                        <span class="tooltip-text">How many similar songs to find. More results = longer playlist. Typical values: 10-50 songs for a good mix.</span>
+                        <span class="tooltip-text">How many similar songs to find. Ask for fewer to focus on the closest matches, or more for a longer playlist.</span>
                     </span>
                 </label>
                 <input type="number" id="n" name="n" value="{{ similarity_n_default }}" min="{{ similarity_n_default|min_bound(1) }}" max="{{ similarity_n_default|max_bound(200) }}">
             </div>
         </div>
+        {{ vocal_filter() }}
         <div class="param-group">
             <div class="checkbox-container">
                 <input type="checkbox" id="eliminate_duplicates" name="eliminate_duplicates" checked>
@@ -143,7 +144,7 @@
                     Radius Similarity
                     <span class="info-tooltip" tabindex="0">
                         <span class="info-icon"></span>
-                        <span class="tooltip-text">Groups similar songs into "buckets" and orders them for better listening flow. Recommended for smoother transitions between tracks.</span>
+                        <span class="tooltip-text">Enable this to group and order similar songs for smoother transitions between tracks.</span>
                     </span>
                 </label>
             </div>
@@ -152,6 +153,7 @@
                 <label for="mood_similarity">Filter by mood similarity (danceability, energy, etc.)</label>
             </div>-->
         </div>
+        <div class="song-player-options"></div>
         <button type="submit" class="btn btn-primary btn-block">
             Find Similar Tracks
         </button>
@@ -191,7 +193,6 @@
 
         (() => {
             let currentTrackIds = [];
-            let currentTracks = [];
 
             // Mood centroid data cache
             let moodCentroidsCache = null;
@@ -354,7 +355,7 @@
                 onSelect: selectTrack
             });
 
-            // Graph visualization removed - kept UI and results table only.
+            let similarityRun = 0;
 
             // --- Main Form Submission ---
             similarityForm.addEventListener('submit', async function (event) {
@@ -364,11 +365,14 @@
                 const eliminateDuplicates = document.getElementById('eliminate_duplicates').checked;
                 const radiusSimilarity = document.getElementById('radius_similarity').checked;
 
+                const run = ++similarityRun;
+                currentTrackIds = [];
                 resultsContainer.classList.remove('hidden');
                 playlistCreator.classList.add('hidden');
                 statusDiv.textContent = 'Searching...';
                 statusDiv.className = '';
                 resultsTableWrapper.innerHTML = '';
+                AudioMusePlayer.hide(resultsTableWrapper);
                 document.getElementById('max-distance').textContent = '';
 
                 let params;
@@ -425,21 +429,27 @@
                     });
                     playlistLabel = (document.getElementById('selected_item_title') && document.getElementById('selected_item_title').value) ? document.getElementById('selected_item_title').value : 'Unknown';
                 }
+                const defaultPlaylistName = _currentMode === 'mood'
+                    ? 'Similar to Mood: ' + selectedMoodLabelForPlaylist
+                    : _currentMode === 'anchor'
+                        ? 'Similar to Anchor: ' + playlistLabel
+                        : 'Similar to ' + playlistLabel;
 
                 try {
                     const response = await fetch(`{{ url_for('ivf_bp.get_similar_tracks_endpoint') }}?${params}`);
                     const data = await readJsonBody(response);
+                    if (run !== similarityRun) return;
 
                     if (!response.ok || data === null) throw new Error(apiErrorText(data, `Server returned an error (HTTP ${response.status})`));
 
                     if (data.length === 0) {
-                        statusDiv.textContent = 'No similar tracks found.';
+                        statusDiv.textContent = AudioMuseVocals.filtered ? 'No similar tracks matched this vocal filter.' : 'No similar tracks found.';
                         return;
                     }
 
                     // Fetch max distance only in song mode
-                    if (!isVectorMode) {
-                        const itemId = selectedItemIdInput.value;
+                    if (!isVectorMode && !AudioMuseVocals.filtered) {
+                        const itemId = params.get('item_id');
                         try {
                             const mdResp = await fetch(`{{ url_for('ivf_bp.get_max_distance_endpoint') }}?item_id=` + encodeURIComponent(itemId));
                             if (mdResp.ok) {
@@ -466,8 +476,10 @@
                                             text += ' - Farthest track ID: ' + farId;
                                         }
                                     }
+                                    if (run !== similarityRun) return;
                                     maxDistDiv.textContent = text;
                                 } else {
+                                    if (run !== similarityRun) return;
                                     maxDistDiv.textContent = '';
                                 }
                             }
@@ -476,38 +488,22 @@
                         }
                     }
 
-                    if (!isVectorMode) {
-                        const itemId = selectedItemIdInput.value;
-                        currentTrackIds = [itemId, ...data.map(track => track.item_id)];
-                        currentTracks = [
-                            {
-                                id: itemId,
-                                title: playlistLabel,
-                                author: (document.getElementById('selected_item_artist') && document.getElementById('selected_item_artist').value) || 'Unknown',
-                                album: (document.getElementById('selected_item_album') && document.getElementById('selected_item_album').value) || 'Unknown'
-                            },
-                            ...data.map(track => ({id: track.item_id, title: track.title, author: track.author, album: track.album || 'Unknown'}))
-                        ];
-                    } else {
-                        currentTrackIds = data.map(track => track.item_id);
-                        currentTracks = data.map(track => ({id: track.item_id, title: track.title, author: track.author, album: track.album || 'Unknown'}));
-                    }
+                    if (run !== similarityRun) return;
+                    const seed = isVectorMode ? null : { item_id: params.get('item_id'), title: playlistLabel };
+                    const songs = await AudioMusePlayer.arrange(resultsTableWrapper, data, { seed });
+                    if (run !== similarityRun) return;
+                    currentTrackIds = songs.map(track => track.item_id);
+                    if (seed) currentTrackIds.unshift(seed.item_id);
 
-                    statusDiv.textContent = 'Found ' + data.length + ' similar tracks.';
-                    resultsTableWrapper.innerHTML = renderSongList(data, { metric: songDistanceBadge });
+                    statusDiv.textContent = 'Found ' + songs.length + ' similar tracks.';
+                    resultsTableWrapper.innerHTML = renderSongList(songs, { metric: songDistanceBadge });
+                    AudioMusePlayer.show(resultsTableWrapper);
                     playlistCreator.classList.remove('hidden');
                     playlistStatusDiv.textContent = '';
-                    let defaultPlaylistName;
-                    if (_currentMode === 'mood') {
-                        defaultPlaylistName = 'Similar to Mood: ' + selectedMoodLabelForPlaylist;
-                    } else if (_currentMode === 'anchor') {
-                        defaultPlaylistName = 'Similar to Anchor: ' + playlistLabel;
-                    } else {
-                        defaultPlaylistName = 'Similar to ' + playlistLabel;
-                    }
                     document.getElementById('playlist_name').value = defaultPlaylistName;
 
                 } catch (error) {
+                    if (run !== similarityRun) return;
                     statusDiv.textContent = `Error: ${error.message}`;
                     statusDiv.className = 'status-error';
                     console.error('Fetch error:', error);

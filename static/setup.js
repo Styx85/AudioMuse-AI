@@ -57,6 +57,138 @@ var currentNoRestrictionCheckbox = null;  // pseudo-entry: when checked, MUSIC_L
 // audiomuse_users and the setup wizard must not allow editing admin
 // credentials here. User management happens in /users instead.
 var hasAdminUser = false;
+var OIDC_INPUT_IDS = [
+    'OIDC_ISSUER_URL', 'OIDC_CLIENT_ID', 'OIDC_CLIENT_SECRET', 'OIDC_SCOPES',
+    'OIDC_USERNAME_CLAIM', 'OIDC_GROUPS_CLAIM', 'OIDC_USER_GROUP', 'OIDC_ADMIN_GROUP', 'OIDC_BUTTON_LABEL',
+    'OIDC_REDIRECT_URI', 'OIDC_CA_CERT', 'OIDC_VERIFY_TLS'
+];
+var OIDC_REQUIRED_IDS = new Set(['OIDC_ISSUER_URL', 'OIDC_CLIENT_ID', 'OIDC_USER_GROUP', 'OIDC_ADMIN_GROUP', 'OIDC_REDIRECT_URI']);
+var oidcAutoCallbackUrl = '';
+var oidcTestRevision = 0;
+
+function fillSecretOrValue(input, name, basicData, secretHasValue) {
+    if (!input) {
+        return;
+    }
+    if (secretHasValue[name]) {
+        input.value = '********';
+    } else {
+        input.value = basicData[name] || '';
+    }
+    input.dataset.originalValue = input.value;
+}
+
+function updateOidcCallbackDisplay() {
+    var callback = document.getElementById('OIDC_REDIRECT_URI');
+    var logout = document.getElementById('oidc-logout-url');
+    if (!callback || !logout) {
+        return;
+    }
+    var callbackUrl = callback.value.trim();
+    var callbackPath = '/auth/oidc/callback';
+    var logoutUrl = '';
+    if (callbackUrl.endsWith(callbackPath)) {
+        logoutUrl = callbackUrl.slice(0, -callbackPath.length) + '/auth/oidc/backchannel-logout';
+    }
+    logout.value = logoutUrl;
+}
+
+async function copyOidcUrl(inputId, feedbackId, label) {
+    var input = document.getElementById(inputId);
+    var feedback = document.getElementById(feedbackId);
+    try {
+        if (navigator.clipboard && window.isSecureContext) {
+            await navigator.clipboard.writeText(input.value);
+        } else {
+            input.select();
+            if (!document.execCommand('copy')) { // NOSONAR(S1874) - fallback for plain HTTP/IP hosts where the Clipboard API is unavailable
+                throw new Error('Clipboard unavailable');
+            }
+        }
+        feedback.textContent = label + ' copied.';
+    } catch {
+        input.focus();
+        input.select();
+        feedback.textContent = label + ' selected. Copy it using your browser or keyboard.';
+    }
+}
+
+function updateOidcVisibility(authEnabled) {
+    var section = document.getElementById('oidc-section');
+    var details = document.getElementById('oidc-details');
+    var enabledSelect = document.getElementById('OIDC_ENABLED');
+    if (!section || !details || !enabledSelect) {
+        return;
+    }
+    section.style.display = authEnabled ? 'block' : 'none';
+    enabledSelect.disabled = !authEnabled;
+    var oidcOn = authEnabled && enabledSelect.value === 'true';
+    details.style.display = oidcOn ? 'block' : 'none';
+    var disableNotice = document.getElementById('oidc-disable-notice');
+    if (disableNotice) {
+        disableNotice.hidden = !authEnabled || enabledSelect.value !== 'false' || enabledSelect.dataset.originalValue !== 'true';
+    }
+    OIDC_INPUT_IDS.forEach(function(id) {
+        var input = document.getElementById(id);
+        if (input) {
+            input.disabled = !oidcOn;
+            input.required = oidcOn && OIDC_REQUIRED_IDS.has(id);
+        }
+    });
+    var testButton = document.getElementById('oidc-test-button');
+    if (testButton) {
+        testButton.disabled = !oidcOn;
+    }
+}
+
+function testOidcProvider() {
+    var button = document.getElementById('oidc-test-button');
+    var feedback = document.getElementById('oidc-test-feedback');
+    var issuerInput = document.getElementById('OIDC_ISSUER_URL');
+    var issuer = issuerInput ? issuerInput.value.trim() : '';
+    var certificateInput = document.getElementById('OIDC_CA_CERT');
+    var verifySelect = document.getElementById('OIDC_VERIFY_TLS');
+    var revision = ++oidcTestRevision;
+    button.disabled = true;
+    feedback.className = 'status-pending inline-feedback';
+    feedback.style.display = 'block';
+    feedback.textContent = 'Checking provider discovery...';
+    fetch('/api/setup/oidc/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ config: {
+            OIDC_ISSUER_URL: issuer,
+            OIDC_CA_CERT: certificateInput ? certificateInput.value : '',
+            OIDC_VERIFY_TLS: verifySelect ? verifySelect.value : 'true'
+        } })
+    }).then(function(resp) {
+        return resp.json().catch(function() { return {}; }).then(function(data) {
+            if (!resp.ok) {
+                throw new Error(apiErrorText(data, 'Unable to test the provider (HTTP ' + resp.status + ').'));
+            }
+            return data;
+        });
+    }).then(function(data) {
+        if (revision !== oidcTestRevision) { return; }
+        issuerInput.value = data.issuer;
+        feedback.className = 'status-success inline-feedback';
+        feedback.textContent = 'Provider found: ' + data.issuer + '. Save and try an SSO login to verify the client credentials and permissions.';
+    }).catch(function(err) {
+        if (revision !== oidcTestRevision) { return; }
+        feedback.className = 'status-failure inline-feedback';
+        feedback.textContent = 'Provider test failed: ' + err.message;
+    }).finally(function() {
+        if (revision === oidcTestRevision) {
+            button.disabled = document.getElementById('AUTH_ENABLED').value !== 'true' || document.getElementById('OIDC_ENABLED').value !== 'true';
+        }
+    });
+}
+
+function invalidateOidcTest() {
+    oidcTestRevision++;
+    document.getElementById('oidc-test-feedback').style.display = 'none';
+    updateOidcVisibility(document.getElementById('AUTH_ENABLED').value === 'true');
+}
 
 function updateAuthVisibility() {
     var authEnabled = document.getElementById('AUTH_ENABLED').value === 'true';
@@ -98,7 +230,7 @@ function updateAuthVisibility() {
         apiTokenInput.required = false;
         var label = document.querySelector('label[for="API_TOKEN"]');
         if (label) {
-            // Update only the leading text node so the info-tooltip span is preserved.
+            // Update only the leading text node so the info-tooltip element is preserved.
             var newText = authEnabled ? 'API token (optional) ' : 'API token ';
             if (label.firstChild && label.firstChild.nodeType === Node.TEXT_NODE) {
                 label.firstChild.nodeValue = newText;
@@ -107,6 +239,7 @@ function updateAuthVisibility() {
             }
         }
     }
+    updateOidcVisibility(authEnabled);
 }
 
 function createInputField(field, value) {
@@ -161,12 +294,7 @@ function createInputField(field, value) {
         if (value !== undefined && value !== null && String(value) !== '') {
             var raw = String(value).trim();
             if (field.type === 'boolean') {
-                var rl = raw.toLowerCase();
-                if (rl === '1' || rl === 'true' || rl === 'yes' || rl === 'on') {
-                    normalized = 'true';
-                } else if (rl === '0' || rl === 'false' || rl === 'no' || rl === 'off') {
-                    normalized = 'false';
-                }
+                normalized = normalizeFlagValue(raw, '');
             } else {
                 for (var oi = 0; oi < selectOptions.length; oi++) {
                     if (selectOptions[oi].toLowerCase() === raw.toLowerCase()) {
@@ -202,7 +330,8 @@ function createInputField(field, value) {
             input.appendChild(optEl);
         });
         input.value = normalized;
-        input.dataset.originalValue = field.originalValue !== undefined ? field.originalValue : normalized;
+        var original = field.originalValue !== undefined ? field.originalValue : normalized;
+        input.dataset.originalValue = field.type === 'boolean' ? normalizeFlagValue(original, original) : original;
     } else {
         if (field.inputType) {
             input.type = field.inputType;
@@ -497,7 +626,7 @@ var ADVANCED_SECTIONS = [
     {
         title: 'Similarity & IVF Index',
         items: [
-            'SIMILARITY_ELIMINATE_DUPLICATES_DEFAULT', 'SIMILARITY_RADIUS_DEFAULT', 'IVF_METRIC',
+            'SIMILARITY_ELIMINATE_DUPLICATES_DEFAULT', 'SIMILARITY_RADIUS_DEFAULT', 'INSTRUMENTAL_FILTER_DEFAULT', 'IVF_METRIC',
             'IVF_NPROBE', 'IVF_RERANK_OVERFETCH', 'IVF_NLIST_MAX', 'IVF_STORAGE_DTYPE',
             'IVF_TRAIN_POINTS_PER_CELL', 'IVF_MAX_CELL_MB',
             'IVF_MAX_PART_SIZE_MB', 'IVF_QUERY_CACHE_MB', 'IVF_READ_BATCH_CELLS', 'IVF_GLOBAL_CACHE_MB',
@@ -515,6 +644,7 @@ var ADVANCED_SECTIONS = [
             'DUPLICATE_DISTANCE_THRESHOLD_COSINE_LYRICS_AXIS',
             'DUPLICATE_DISTANCE_THRESHOLD_HYPERBOLIC',
             'DUPLICATE_DISTANCE_THRESHOLD_COSINE_CLAP',
+            'DUPLICATE_DISTANCE_THRESHOLD_NEURAL_FINGERPRINT',
             'DUPLICATE_DISTANCE_CHECK_LOOKBACK',
             'MOOD_SIMILARITY_THRESHOLD', 'MOOD_SIMILARITY_ENABLE', 'MOOD_SCORE_MATCH_THRESHOLD'
         ]
@@ -559,11 +689,18 @@ var ADVANCED_SECTIONS = [
         ]
     },
     {
+        title: 'Song Player',
+        items: [
+            'SONG_DEMO_SECONDS'
+        ]
+    },
+    {
         title: 'Lyrics & SemGrove Search',
         items: [
             'LYRICS_API_ENABLE', 'LYRICS_MUSICNN_SKIP',
-            'MUSICSERVER_LYRICS_TIMEOUT', 'VAD_VOICE_RECOGNITION', 'LYRICS_ASR_BEAM_SIZE',
-            'LYRICS_WHISPER_INTRA_OP_THREADS',
+            'MUSICSERVER_LYRICS_TIMEOUT', 'LYRICS_STUDENT_MIN_SINGING',
+            'LYRICS_STUDENT_SURE_SINGING', 'VAD_VOICE_RECOGNITION',
+            'LYRICS_STUDENT_MIN_FREE_RAM_GB',
             'LYRICS_ASR_MIN_AVG_LOGPROB', 'LYRICS_ASR_NON_ENGLISH_MIN_LOGPROB',
             'LYRICS_MIN_CHARS_FOR_EMBEDDING', 'LYRICS_TEXT_MAX_COMPRESSION_RATIO',
             'LYRICS_LANG_CONFIDENCE_MIN', 'LYRICS_CJK_SCRIPT_MIN_RATIO', 'LYRICS_GTE_WARMUP_DURATION',
@@ -609,7 +746,17 @@ var ADVANCED_SECTIONS = [
 ];
 var ADVANCED_OTHER_TITLE = 'Other parameters';
 
-var ML_MODEL_FLAGS = ['CLAP_ENABLED', 'LYRICS_ENABLED', 'LYRICS_ASR_ENABLE', 'NEURAL_FINGERPRINT_ENABLED'];
+var ML_MODEL_FLAGS = ['CLAP_ENABLED', 'LYRICS_ENABLED', 'LYRICS_ASR_ENABLE', 'NEURAL_FINGERPRINT_ENABLED', 'SMART_FADE_ADVANCED'];
+var SMART_FADE_FLAGS = [
+    'SMART_FADE_BEAT_MIX_ENABLED', 'SMART_FADE_BEAT_RISE_ENABLED', 'SMART_FADE_PERCUSSION_MIX_ENABLED',
+    'SMART_FADE_EQ_BLEND_ENABLED', 'SMART_FADE_FILTER_RISE_ENABLED', 'SMART_FADE_VOCAL_HANDOFF_ENABLED'
+];
+var SMART_FADE_TUNING = [
+    'SMART_FADE_END_MARGIN_SECONDS', 'SMART_FADE_SEARCH_SECONDS', 'SMART_FADE_ENERGY_DROP_DB',
+    'SMART_FADE_RECOVER_SECONDS', 'SMART_FADE_END_RECOVER_SECONDS', 'SMART_FADE_ENTRY_LIMIT_SECONDS',
+    'SMART_FADE_VOCAL_MIX_SECONDS', 'SMART_FADE_VOCAL_DUCK_DB', 'SMART_FADE_VOCAL_TAIL_DB',
+    'SMART_FADE_LEVEL_CACHE_SIZE', 'SMART_FADE_IDLE_SECONDS', 'SMART_FADE_DJUSTIFY'
+];
 
 function normalizeFlagValue(raw, fallback) {
     var text = String(raw === undefined || raw === null ? '' : raw).trim().toLowerCase();
@@ -626,7 +773,49 @@ function modelSwitchFor(flag) {
     return document.querySelector('#ml-models-section input[type="checkbox"][data-flag="' + flag + '"]');
 }
 
+function smartFadeSwitchFor(flag) {
+    return document.querySelector('#smart-fade-config input[type="checkbox"][data-flag="' + flag + '"]');
+}
+
+function updateSmartFadeAvailability() {
+    var neural = modelSwitchFor('NEURAL_FINGERPRINT_ENABLED');
+    var neuralOn = !!(neural && neural.checked);
+    document.querySelectorAll('#smart-fade-config .ml-model-row').forEach(function(row) {
+        var checkbox = row.querySelector('input[type="checkbox"][data-flag]');
+        if (checkbox) {
+            checkbox.disabled = !neuralOn;
+        }
+        row.classList.toggle('is-locked', !neuralOn || !checkbox);
+    });
+    document.querySelectorAll('#smart-fade-fields input, #smart-fade-fields select').forEach(function(input) {
+        input.disabled = !neuralOn;
+    });
+    var note = document.getElementById('smart-fade-needs-neural');
+    if (note) {
+        note.hidden = neuralOn;
+    }
+}
+
+function updateInstrumentalDefaultAvailability() {
+    var select = document.getElementById('INSTRUMENTAL_FILTER_DEFAULT');
+    if (!select) {
+        return;
+    }
+    var clap = modelSwitchFor('CLAP_ENABLED');
+    var lyrics = modelSwitchFor('LYRICS_ENABLED');
+    select.disabled = !(clap && clap.checked && lyrics && lyrics.checked);
+}
+
 function updateModelSwitchDependencies() {
+    updateSmartFadeAvailability();
+    updateInstrumentalDefaultAvailability();
+    var neural = modelSwitchFor('NEURAL_FINGERPRINT_ENABLED');
+    var advanced = modelSwitchFor('SMART_FADE_ADVANCED');
+    if (neural && advanced) {
+        var neuralOn = neural.checked;
+        advanced.disabled = !neuralOn;
+        advanced.closest('.ml-model-row')?.classList.toggle('is-locked', !neuralOn);
+    }
     var lyrics = modelSwitchFor('LYRICS_ENABLED');
     var whisper = modelSwitchFor('LYRICS_ASR_ENABLE');
     if (!lyrics || !whisper) {
@@ -638,15 +827,35 @@ function updateModelSwitchDependencies() {
 }
 
 function renderModelSwitches(fields) {
+    loadFlagSwitches(ML_MODEL_FLAGS, modelSwitchFor, fields);
+    updateModelSwitchDependencies();
+}
+
+function renderSmartFadeSwitches(fields) {
+    loadFlagSwitches(SMART_FADE_FLAGS, smartFadeSwitchFor, fields);
+    var tuning = document.getElementById('smart-fade-fields');
+    if (tuning) {
+        tuning.innerHTML = '';
+        renderAdvancedSection(tuning, 'Fine tuning', SMART_FADE_TUNING, fieldsByName(fields), {});
+    }
+    updateSmartFadeAvailability();
+}
+
+function fieldsByName(fields) {
     var byName = {};
     (fields || []).forEach(function(field) {
         if (field && field.name) {
             byName[field.name] = field;
         }
     });
-    ML_MODEL_FLAGS.forEach(function(flag) {
+    return byName;
+}
+
+function loadFlagSwitches(flags, switchFor, fields) {
+    var byName = fieldsByName(fields);
+    flags.forEach(function(flag) {
         var hidden = document.getElementById(flag);
-        var checkbox = modelSwitchFor(flag);
+        var checkbox = switchFor(flag);
         if (!hidden || !checkbox) {
             return;
         }
@@ -658,7 +867,6 @@ function renderModelSwitches(fields) {
         hidden.dataset.originalValue = current;
         checkbox.checked = current === 'true';
     });
-    updateModelSwitchDependencies();
 }
 
 var MODEL_COVERAGE_LABELS = ['No index yet', 'Just started', 'Partial', 'More than half', 'Most songs', 'Ready'];
@@ -703,6 +911,19 @@ ML_MODEL_FLAGS.forEach(function(flag) {
         }
         updateModelSwitchDependencies();
         renderModelCoverage(modelCoverageLevels);
+    });
+});
+
+SMART_FADE_FLAGS.forEach(function(flag) {
+    var checkbox = smartFadeSwitchFor(flag);
+    if (!checkbox) {
+        return;
+    }
+    checkbox.addEventListener('change', function() {
+        var hidden = document.getElementById(flag);
+        if (hidden) {
+            hidden.value = checkbox.checked ? 'true' : 'false';
+        }
     });
 });
 
@@ -751,7 +972,7 @@ function buildAdvancedFieldRow(field) {
     return createInputField(fieldConfig, field.value);
 }
 
-function renderAdvancedSection(title, items, byName, consumed) {
+function renderAdvancedSection(container, title, items, byName, consumed) {
     var body = document.createDocumentFragment();
     var count = 0;
     items.forEach(function(name) {
@@ -772,7 +993,7 @@ function renderAdvancedSection(title, items, byName, consumed) {
     summary.textContent = title + ' (' + count + ')';
     details.appendChild(summary);
     details.appendChild(body);
-    advancedFields.appendChild(details);
+    container.appendChild(details);
 }
 
 function setAllAdvancedSections(open) {
@@ -787,15 +1008,10 @@ function renderAdvancedFields(fields) {
     if (!fields) {
         return;
     }
-    var byName = {};
-    fields.forEach(function(field) {
-        if (field && field.name) {
-            byName[field.name] = field;
-        }
-    });
+    var byName = fieldsByName(fields);
     var consumed = {};
     ADVANCED_SECTIONS.forEach(function(section) {
-        renderAdvancedSection(section.title, section.items, byName, consumed);
+        renderAdvancedSection(advancedFields, section.title, section.items, byName, consumed);
     });
     // Catch-all for any advanced field not claimed by a named section, in the
     // order the server returned them (alphabetical).
@@ -805,7 +1021,7 @@ function renderAdvancedFields(fields) {
         return field.name;
     });
     if (leftovers.length) {
-        renderAdvancedSection(ADVANCED_OTHER_TITLE, leftovers, byName, consumed);
+        renderAdvancedSection(advancedFields, ADVANCED_OTHER_TITLE, leftovers, byName, consumed);
     }
 }
 
@@ -867,32 +1083,35 @@ function loadSetupData() {
             confirmInput.value = '';
             confirmInput.dataset.originalValue = '';
         }
-        if (tokenInput) {
-            if (secretHasValue.API_TOKEN) {
-                tokenInput.value = '********';
-                tokenInput.dataset.originalValue = '********';
-            } else {
-                tokenInput.value = basicData.API_TOKEN || '';
-                tokenInput.dataset.originalValue = tokenInput.value;
-            }
+        fillSecretOrValue(tokenInput, 'API_TOKEN', basicData, secretHasValue);
+        fillSecretOrValue(document.getElementById('JWT_SECRET'), 'JWT_SECRET', basicData, secretHasValue);
+        var oidcEnabledSelect = document.getElementById('OIDC_ENABLED');
+        if (oidcEnabledSelect) {
+            oidcEnabledSelect.value = String(basicData.OIDC_ENABLED).toLowerCase() === 'true' ? 'true' : 'false';
+            oidcEnabledSelect.dataset.originalValue = oidcEnabledSelect.value;
         }
-        var jwtInput = document.getElementById('JWT_SECRET');
-        if (jwtInput) {
-            if (secretHasValue.JWT_SECRET) {
-                jwtInput.value = '********';
-                jwtInput.dataset.originalValue = '********';
-            } else {
-                if (basicData.JWT_SECRET) {
-                    jwtInput.value = basicData.JWT_SECRET;
-                } else {
-                    jwtInput.value = '';
-                }
-                jwtInput.dataset.originalValue = jwtInput.value;
-            }
+        OIDC_INPUT_IDS.forEach(function(id) {
+            fillSecretOrValue(document.getElementById(id), id, basicData, secretHasValue);
+        });
+        ['OIDC_USER_GROUP', 'OIDC_ADMIN_GROUP'].forEach(function(id) {
+            var input = document.getElementById(id);
+            if (!input.value.trim()) { input.value = input.placeholder; }
+        });
+        var oidcVerifySelect = document.getElementById('OIDC_VERIFY_TLS');
+        if (oidcVerifySelect) {
+            oidcVerifySelect.value = String(basicData.OIDC_VERIFY_TLS).toLowerCase() === 'false' ? 'false' : 'true';
+            oidcVerifySelect.dataset.originalValue = oidcVerifySelect.value;
         }
+        oidcAutoCallbackUrl = data.oidc_callback_url || '';
+        var oidcRedirectInput = document.getElementById('OIDC_REDIRECT_URI');
+        if (oidcRedirectInput && !oidcRedirectInput.value.trim()) {
+            oidcRedirectInput.value = oidcAutoCallbackUrl;
+        }
+        updateOidcCallbackDisplay();
         var visibleAdvancedData = Array.isArray(advancedData)
             ? advancedData.filter(function(f) {
-                return f && f.name !== 'MUSIC_LIBRARIES' && !ML_MODEL_FLAGS.includes(f.name);
+                return f && f.name !== 'MUSIC_LIBRARIES' && !ML_MODEL_FLAGS.includes(f.name) && !SMART_FADE_FLAGS.includes(f.name)
+                    && !SMART_FADE_TUNING.includes(f.name);
             })
             : advancedData;
         currentSelectedLibraries = splitLibraryList(data.music_libraries);
@@ -913,6 +1132,7 @@ function loadSetupData() {
         renderServerFields(mediaServerSelect.value, basicData, secretHasValue);
         renderAdvancedFields(visibleAdvancedData);
         renderModelSwitches(advancedData);
+        renderSmartFadeSwitches(advancedData);
         renderModelCoverage(data.model_coverage);
         populateLyricsApiFields(data.lyrics_api_fields);
         populateAiPromptFields(data.ai_prompt_fields);
@@ -1126,7 +1346,8 @@ function renderLibraryCheckboxes(libraries, selectedNames) {
         var anyMatch = false;
         for (var j = 0; j < libraries.length; j++) {
             var libName = libraries[j] && libraries[j].name ? String(libraries[j].name).toLowerCase() : '';
-            if (libName && selectedLower[libName]) { anyMatch = true; break; }
+            var libValue = libraries[j]?.value ? String(libraries[j].value).toLowerCase() : '';
+            if ((libName && selectedLower[libName]) || (libValue && selectedLower[libValue])) { anyMatch = true; break; }
         }
         if (!anyMatch) noRestriction = true;
     }
@@ -1138,6 +1359,7 @@ function renderLibraryCheckboxes(libraries, selectedNames) {
     noRow.style.gap = '0.5rem';
     noRow.style.fontWeight = '500';
     var noCb = document.createElement('input');
+    noCb.id = 'music-libraries-all';
     noCb.type = 'checkbox';
     noCb.checked = noRestriction;
     noCb.style.width = 'auto';
@@ -1152,21 +1374,23 @@ function renderLibraryCheckboxes(libraries, selectedNames) {
     musicLibrariesList.appendChild(noRow);
     currentNoRestrictionCheckbox = noCb;
 
-    libraries.forEach(function(lib) {
+    libraries.forEach(function(lib, index) {
         var name = lib && lib.name ? String(lib.name) : '';
         if (!name) return;
+        var value = lib.value && !selectedLower[name.toLowerCase()] ? String(lib.value) : name;
         var row = document.createElement('label');
         row.style.display = 'flex';
         row.style.alignItems = 'center';
         row.style.gap = '0.5rem';
         row.style.fontWeight = '400';
         var cb = document.createElement('input');
+        cb.id = 'music-library-' + index;
         cb.type = 'checkbox';
-        cb.dataset.libraryName = name;
+        cb.dataset.libraryName = value;
         // When "No restriction" is on, individual rows are visually checked
         // but disabled (the user shouldn't be picking from a list that is
         // already overridden). When off, honor the saved selection.
-        cb.checked = noRestriction ? false : !!selectedLower[name.toLowerCase()];
+        cb.checked = noRestriction ? false : !!selectedLower[value.toLowerCase()];
         // Override `.field-row input { width: 100% }` from setup.html - that
         // global rule would stretch each checkbox across the row and push
         // the label text to the far right.
@@ -1398,6 +1622,10 @@ setupForm.addEventListener('submit', function(event) {
         config.MUSIC_LIBRARIES = mlValue;
     }
     var payload = { config: config };
+    var oidcSecret = document.getElementById('OIDC_CLIENT_SECRET');
+    if (!oidcSecret.disabled && oidcSecret.dataset.originalValue === '********' && oidcSecret.value === '') {
+        payload.clear_oidc_client_secret = true;
+    }
     if (document.getElementById('MEDIASERVER_TYPE').value === 'navidrome') {
         payload.navidrome_auth_mode = getNavidromeAuthMode();
     }
@@ -1455,6 +1683,18 @@ document.getElementById('test-button').addEventListener('click', testConnection)
 serverConfigFields.addEventListener('input', updateTestButtonState);
 document.getElementById('MEDIASERVER_TYPE').addEventListener('change', updateServerFields);
 document.getElementById('AUTH_ENABLED').addEventListener('change', updateAuthVisibility);
+document.getElementById('OIDC_ENABLED').addEventListener('change', updateAuthVisibility);
+document.getElementById('OIDC_REDIRECT_URI').addEventListener('input', updateOidcCallbackDisplay);
+document.getElementById('oidc-copy-callback').addEventListener('click', function() {
+    void copyOidcUrl('OIDC_REDIRECT_URI', 'oidc-copy-feedback', 'Redirect URL');
+});
+document.getElementById('oidc-copy-logout').addEventListener('click', function() {
+    void copyOidcUrl('oidc-logout-url', 'oidc-logout-copy-feedback', 'Logout URL');
+});
+document.getElementById('oidc-test-button').addEventListener('click', testOidcProvider);
+['OIDC_ISSUER_URL', 'OIDC_CA_CERT', 'OIDC_VERIFY_TLS', 'OIDC_ENABLED', 'AUTH_ENABLED'].forEach(function(id) {
+    document.getElementById(id).addEventListener('input', invalidateOidcTest);
+});
 
 // Advisory-only admin password length recommendation (never blocks saving).
 const RECOMMENDED_ADMIN_PASSWORD_LENGTH = 15;
@@ -1842,6 +2082,7 @@ function renderLyricsApiAnalysis(slot) {
             valEl.textContent = val.length > 45 ? val.substring(0, 45) + '\u2026' : val;
             valEl.style.cssText = 'color:var(--text-muted,#666); font-size:0.9rem; min-width:0; overflow:hidden;';
             var sel = document.createElement('select');
+            sel.name = 'lyrics_param_role';
             sel.style.cssText = 'width:auto; margin-bottom:0; padding:0.35rem 0.55rem; font-size:0.88rem;';
             [['none','\u2014 ignore \u2014'],['artist','Artist'],['title','Title'],['apikey','API key']].forEach(function(r) {
                 var opt = document.createElement('option');
@@ -1877,6 +2118,7 @@ function renderLyricsApiAnalysis(slot) {
             nameEl.style.cssText = 'background:var(--bg-card,#f0f0f0); padding:0.15rem 0.45rem; border-radius:4px; white-space:nowrap;';
             var emptyEl = document.createElement('span');
             var sel = document.createElement('select');
+            sel.name = 'lyrics_path_role';
             sel.style.cssText = 'width:auto; margin-bottom:0; padding:0.35rem 0.55rem; font-size:0.88rem;';
             [['none','\u2014 ignore \u2014'],['artist','Artist'],['title','Title']].forEach(function(r) {
                 var opt = document.createElement('option');
